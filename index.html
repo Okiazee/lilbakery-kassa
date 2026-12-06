@@ -474,7 +474,7 @@ select.input { appearance: none; -webkit-appearance: none; background-image: lin
 <script>
 (() => {
 'use strict';
-const APP_VERSION = '1.11.0';
+const APP_VERSION = '1.11.1';
 const APP_DATE = '2026-11-01';
 const STORE_KEY = 'lilbakery.kassa.v1';
 const VAT_RATES = [6, 12, 25, 0];
@@ -1136,6 +1136,15 @@ function markSent(o, kind, channel) {
   if (kind === 'bekraftelse' && o.status === 'ny') { o.status = 'bekraftad'; KO.log(o, 'Bekräftad', now); }
   o.updatedAt = now.toISOString(); save(); touchBackup();
   if (ui.view === 'forbestallningar') rerenderKeepScroll(); else renderNav();
+}
+// Bekräfta direkt. Summeringen till kunden skickas sedan via knappen i rutan eller Meddelande på kortet.
+function confirmOrder(o) {
+  if (!o || o.status !== 'ny') return;
+  if (KO.missingPrices(o) || !o.lines.length) { toast('Sätt pris på alla varor innan du bekräftar', 'bad', { duration: 6000 }); orderDialog(o.id); return; }
+  const now = new Date();
+  o.status = 'bekraftad'; o.updatedAt = now.toISOString(); KO.log(o, 'Bekräftad', now); save(); touchBackup();
+  if (ui.view === 'forbestallningar') rerenderKeepScroll(); else renderNav();
+  toast(`Beställning B${o.nr} är bekräftad`, 'ok', { action: 'Skicka summering', onAction: () => messageDialog(findPo(o.id) || o, 'bekraftelse') });
 }
 function messageDialog(o, kind = 'bekraftelse') {
   if (!o) return;
@@ -2848,7 +2857,7 @@ const actions = {
   'po-pay': ({ id }) => { const o = findPo(id); if (o) openPreorderInCart(o, paySwish); },
   'po-edit': ({ id }) => orderDialog(id),
   'po-new': () => orderDialog(null),
-  'po-confirm': ({ id }) => messageDialog(findPo(id), 'bekraftelse'),
+  'po-confirm': ({ id }) => confirmOrder(findPo(id)),
   'po-msg': ({ id }) => { const o = findPo(id); if (o) messageDialog(o, o.status === 'ny' ? 'bekraftelse' : 'paminnelse'); },
   'po-cal': ({ id }) => calendarDialog(findPo(id)),
   'po-deliver': ({ id }) => { const o = findPo(id); if (o) deliverOrder(o); },

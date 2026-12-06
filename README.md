@@ -144,8 +144,9 @@ kvar med samma nummer, som B1, B2 och så vidare.
   *Spara som beställning*.
 - Status: Ny, Bekräftad, Utlämnad och Avbokad. Betalning: i kassan eller
   faktureras. En ny beställning får sakna pris, men inte en bekräftad.
-- **Bekräfta** öppnar beställningssummeringen. Den kan kopieras, delas eller mejlas,
-  och beställningen blir då bekräftad. Kunden får veta att inbetalning sker via
+- **Bekräfta** bekräftar beställningen direkt. I rutan som kommer upp öppnar *Skicka summering*
+  beställningssummeringen, som kan kopieras, delas eller mejlas. Även en ny beställning blir
+  bekräftad när summeringen skickas. Kunden får veta att inbetalning sker via
   Swish och att beställningen gäller när betalningen har kommit in. Under *Meddelande* finns också en påminnelse.
   Texterna ändras under Inställningar.
 - **Kalender** visar månaden med antal beställningar per dag. Tryck på en dag för
