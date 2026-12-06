@@ -14,7 +14,8 @@
   const MAX_CHARS = 900000;  // ungefärlig gräns för ett anrop, resten skickas i nästa
   const GONE = '-';          // kontrollsumma för en borttagen post
   const BASE_DAYS = 90;      // avslutade beställningar äldre än så sparas utan bas
-  const MASS = 10;           // fler borttagningar än så, och mer än hälften av allt, kräver att kassan sagt till (S.massOk)
+  const MASS = 10;           // fler borttagna kvitton, beställningar och dagsavslut än så, och mer än hälften av dem, kräver att kassan sagt till (S.massOk)
+  const GUARDED = { kvitto: true, order: true, avslut: true };   // det som inte går att få tillbaka. Produkter och kategorier får bytas ut i klump.
   // Inställningar som delas. PIN, Google Drive och kalendern ställs in på varje enhet.
   // Läggs en ny till här: höj VERSION och flytta värdet från state.meta.delat till inställningarna i kassans migrate.
   const SHARED = ['foretag', 'orgnr', 'adress', 'swish', 'kvittoText', 'epost', 'webb', 'mallBekraftelse', 'mallPaminnelse', 'momsStandard', 'vaxelkassa'];
@@ -149,6 +150,25 @@
     while (S.poolB.length) { const n = S.poolB.shift(); if (!used.has(Number(n))) return n; }
     return null;
   }
+  // Två beställningar med samma nummer. Händer när beställningar har tagits emot medan delningen var avstängd, eller när
+  // ett nummer ur reserven hann användas på två håll. Den som skriptet har sett behåller numret, annars den som skapades
+  // först. Den andra får ett nytt ur reserven. Kvittot till en betald beställning ändras inte.
+  // Ger { done: [id, gammalt nummer, nytt nummer], left: antal som väntar på fler nummer i reserven }.
+  function renumber(state, S) {
+    const done = []; let left = 0; const byNr = new Map();
+    for (const o of state.preorders || []) { const n = Number(o.nr); if (!n) continue; if (!byNr.has(n)) byNr.set(n, []); byNr.get(n).push(o); }
+    const unseen = (o) => { const kn = S.poster['order|' + o.id]; return kn && kn[1] !== GONE ? 0 : 1; };
+    for (const [n, list] of byNr) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => unseen(a) - unseen(b) || String(a.created || '').localeCompare(String(b.created || '')) || String(a.id).localeCompare(String(b.id)));
+      for (const o of list.slice(1)) {
+        const nr = takeB(state, S);
+        if (nr === null) { left += 1; continue; }
+        o.nr = nr; done.push([o.id, n, nr]);
+      }
+    }
+    return { done, left };
+  }
   // Kvittonummer: första enheten har 1, 2, 3 …, övriga en bokstav framför: A1, A2 …
   function receiptNr(serie, n) { return serie ? serie + n : n; }
   function nextNr(receipts, serie) {
@@ -167,10 +187,12 @@
   }
   // base = det båda utgick från (saknas ibland), local = den här enheten, remote = skriptets version. null = borttagen.
   // Fält som bara den ena har ändrat tas därifrån. Har båda ändrat samma fält vinner den senast ändrade,
-  // och utan tidsstämpel den här enheten. En ändrad post vinner över en borttagen.
+  // och utan tidsstämpel den här enheten. En ändrad post vinner över en borttagen, utom för kvitton.
   // info.double sätts när en beställning har betalats på två enheter: { keep, extra } är kvittonumren.
   function merge(typ, base, local, remote, info) {
     const gone = (x) => x === null || x === undefined;
+    // Ett raderat kvitto kommer inte tillbaka. Numren börjar om efter Radera kvitton, och ett gammalt kvitto skulle krocka med ett nytt.
+    if (typ === 'kvitto' && (gone(local) || gone(remote))) return null;
     if (gone(local)) return gone(remote) ? null : clone(remote);
     if (gone(remote)) return clone(local);
     if (typ === 'ordning') { if (!Array.isArray(remote)) return clone(local); if (!Array.isArray(local)) return clone(remote); const seen = new Set(remote); return remote.concat(local.filter((x) => !seen.has(x))); }
@@ -187,8 +209,11 @@
       const lc = changed(local); const rc = changed(remote);
       if (lc && rc) {
         const lp = paid(local); const rp = paid(remote);
-        paySide = lp && !rp ? local : rp && !lp ? remote : localNewer ? local : remote;
-        if (lp && rp && local.receiptId !== remote.receiptId && info) info.double = { keep: paySide.receiptNr, extra: (paySide === local ? remote : local).receiptNr };
+        // Två olika kvitton: det senast betalda gäller. Då vinner också en ny betalning över ett kvitto som den andra sidan har makulerat.
+        const two = lp && rp && local.receiptId !== remote.receiptId;
+        const later = String(local.paidAt || '') >= String(remote.paidAt || '') ? local : remote;
+        paySide = lp && !rp ? local : rp && !lp ? remote : two ? later : localNewer ? local : remote;
+        if (two && info) info.double = { keep: paySide.receiptNr, extra: (paySide === local ? remote : local).receiptNr };
       } else paySide = lc ? local : remote;
     }
     const keys = []; const seenKey = new Set();
@@ -223,7 +248,7 @@
   // ---------- Anrop och svar ----------
   // Vad som ska skickas. pull = skicka inget eget, bara hämta (när enheten går med, eller jämför allt på nytt).
   // sent = det som skickades, till absorb. more = allt fick inte plats, kör en gång till.
-  // blocked = antal borttagningar som stoppades: enheten skulle ha raderat det mesta hos de andra utan att kassan bett om det.
+  // blocked = antal borttagningar som stoppades: enheten skulle ha raderat de flesta kvitton och beställningar hos de andra utan att kassan bett om det.
   function request(state, S, { pull = false } = {}) {
     const poster = []; const sent = {}; let chars = 0; let more = false; let blocked = 0;
     if (!pull) {
@@ -233,8 +258,9 @@
         poster.push([k, bas, data]); sent[k] = { data, h }; chars += data === null ? 40 : JSON.stringify(data).length + 40;
       };
       const tombs = Object.keys(S.poster).filter((k) => !(k in recs) && S.poster[k][1] !== GONE && KNOWN(typeOf(k)));
-      const live = Object.keys(S.poster).filter((k) => S.poster[k][1] !== GONE).length;
-      if (tombs.length > MASS && tombs.length > live / 2 && !S.massOk) blocked = tombs.length;
+      const lost = tombs.filter((k) => GUARDED[typeOf(k)]).length;
+      const live = Object.keys(S.poster).filter((k) => GUARDED[typeOf(k)] && S.poster[k][1] !== GONE).length;
+      if (lost > MASS && lost > live / 2 && !S.massOk) blocked = lost;
       else {
         for (const k of Object.keys(recs)) {
           const kn = S.poster[k]; const h = hash(recs[k]);
@@ -247,7 +273,9 @@
     return { body: { action: 'synk', enhet: S.enhet, serie: S.serie, db: S.db, sedan: S.seq, poster, minB: pull ? 1 : nextB(state), villB: Math.max(0, POOL - S.poolB.length) }, sent, more, blocked };
   }
   // Tar emot skriptets svar. force = skriptets version gäller rakt av. Utan keep tas också det som bara finns här bort
-  // (när en ny enhet går med); med keep ligger det kvar och skickas upp sedan (resync).
+  // (när en ny enhet går med); med keep ligger det kvar och skickas upp sedan (resync). Med keep slås dessutom kvitton,
+  // beställningar och dagsavslut som skiljer sig ihop utan bas, så att en betalning, makulering eller avbokning som
+  // gjordes här medan delningen var avstängd inte går förlorad. Det skriptet har tagit bort förblir borttaget.
   // Ger { changed: nycklar som ändrats i kassan, conflicts: nycklar som slagits ihop, removed: [nyckel, posten som togs bort],
   //       doubles: beställningar betalda på två enheter, progress: något hände,
   //       reset: den delade kassan är en annan än den enheten gick med i }.
@@ -268,10 +296,11 @@
       const data = raw === undefined ? null : raw;
       if (!LISTS[typ]) recs = records(state);   // härledda poster räknas om
       const local = k in recs ? recs[k] : null; const kn = S.poster[k]; const lh = hash(local);
-      const dirty = typ === 'ordning' ? !ordClean[k] : !force && (kn ? kn[1] !== lh : local !== null);
+      const both = force && keep && GUARDED[typ] && local !== null && data !== null && lh !== hash(data);
+      const dirty = typ === 'ordning' ? !ordClean[k] : force ? both : (kn ? kn[1] !== lh : local !== null);
       let next = data;
       if (dirty) {
-        const info = {}; next = merge(typ, S.bas[k], local, data, info); res.conflicts.push(k);
+        const info = {}; next = merge(typ, force ? undefined : S.bas[k], local, data, info); res.conflicts.push(k);
         if (info.double) res.doubles.push(Object.assign({ k, nr: next && next.nr }, info.double));
       }
       if (typ === 'ordning') {
@@ -301,7 +330,7 @@
     return res;
   }
 
-  const api = { VERSION, POOL, GONE, SHARED, LISTS, hash, fresh, migrate, off, forget, records, put, prune, repair, canonIds, orderList, nextB, takeB, receiptNr, nextNr, unionList, merge, request, absorb, typeOf, keyId };
+  const api = { VERSION, POOL, GONE, SHARED, LISTS, hash, fresh, migrate, off, forget, records, put, prune, repair, canonIds, orderList, nextB, takeB, renumber, receiptNr, nextNr, unionList, merge, request, absorb, typeOf, keyId };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.KassaSynk = api;
 })(typeof self !== 'undefined' ? self : this);

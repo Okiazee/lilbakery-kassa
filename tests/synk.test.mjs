@@ -23,23 +23,25 @@ const product = (id, name, over = {}) => ({ id, name, price: 35, vat: 6, categor
 function device(g, id, state = emptyState(), flags = {}) {
   const d = { state, S: Object.assign(K.fresh(id), { on: true }, flags), calls: 0 };
   d.sync = (opts = {}) => {
-    let o = opts; const all = { changed: [], conflicts: [], removed: [], doubles: [], reset: false, upptagen: false, blocked: false };
+    let o = opts; const all = { changed: [], conflicts: [], removed: [], doubles: [], renumbered: [], reset: false, upptagen: false, blocked: false };
     for (let round = 0; round < 14; round++) {
-      const join = !!o.pull; const pull = !!d.S.resync;
+      const join = !!o.pull; const pull = !!d.S.resync; const mass = !!d.S.massOk;
       const { body, sent, more, blocked } = K.request(d.state, d.S, { pull: join || pull });
       if (blocked) { all.blocked = true; K.forget(d.S); continue; }
       if (round && !pull && !d.S.forst && !d.S.nollstall && !body.poster.length && !body.villB) break;
-      if (d.S.nollstall) body.nollstall = true; else if (d.S.forst) body.forst = true;
+      if (d.S.nollstall) body.nollstall = d.S.nollstall; else if (d.S.forst) body.forst = true;
       const json = g.post(JSON.parse(JSON.stringify(body))); d.calls += 1;
       if (o.lose) return all;
+      if (o.during) o.during(d);   // något händer i kassan medan anropet är på väg
       assert.equal(json.ok, true, json.error);
       if (json.upptagen) { all.upptagen = true; K.off(d.S); break; }
       const res = K.absorb(d.state, d.S, sent, json, join ? { force: true, now: NOW } : pull ? { force: true, keep: true, now: NOW } : { now: NOW });
       all.changed.push(...res.changed); all.conflicts.push(...res.conflicts); all.removed.push(...res.removed); all.doubles.push(...res.doubles);
       if (res.reset) { all.reset = true; break; }
-      delete d.S.forst; delete d.S.nollstall; if (pull) delete d.S.resync; if (!more) delete d.S.massOk;
+      const rn = K.renumber(d.state, d.S); all.renumbered.push(...rn.done);
+      delete d.S.forst; delete d.S.nollstall; if (pull && !rn.left) delete d.S.resync; if (mass && !more) delete d.S.massOk;
       o = {};
-      if (!pull && !res.progress && !more) break;
+      if (!pull && !res.progress && !more && !rn.done.length) break;
       assert.ok(round < 13, 'synken tar inte slut');
     }
     return all;
@@ -61,6 +63,7 @@ function voidIt(d, r, ts) {
   const o = r.preorder && d.state.preorders.find((q) => q.id === r.preorder.id && q.receiptId === r.id);
   if (o) { o.status = 'bekraftad'; o.payment = 'obetald'; delete o.paidAt; delete o.receiptId; delete o.receiptNr; delete o.deliveredAt; o.updatedAt = ts; O.log(o, `Kvitto #${r.nr} makulerat, obetald igen`, new Date(ts)); }
 }
+function rejoin(d) { d.S = Object.assign(K.fresh(d.S.enhet, d.S.serie), { on: true }); K.forget(d.S); return d.sync(); }
 const sharedFile = (g) => g.files.find((f) => f.name === 'kassa-delad.json' && !f.trashed);
 
 test('merge: fält som bara den ena ändrat tas därifrån', () => {
@@ -95,7 +98,7 @@ test('merge: makulering som tar bort fält följer med, och utan bas vinner den 
   assert.equal(K.merge('order', undefined, a, b).note, 'A'); assert.equal(K.merge('order', undefined, b, a).note, 'A');
 });
 
-test('merge: makulerat kvitto förblir makulerat, borttaget mot ändrat behåller det ändrade, ordning', () => {
+test('merge: makulerat kvitto förblir makulerat, borttaget mot ändrat behåller det ändrade utom för kvitton, ordning', () => {
   const ok = receipt({ mailed: [{ to: 'a@example.com', at: '2026-12-05T11:00:00.000Z' }] });
   const voided = receipt({ status: 'makulerad', voided: { ts: '2026-12-05T12:00:00.000Z', reason: 'felslag' } });
   for (const m of [K.merge('kvitto', undefined, ok, voided), K.merge('kvitto', undefined, voided, ok)]) {
@@ -104,6 +107,8 @@ test('merge: makulerat kvitto förblir makulerat, borttaget mot ändrat behålle
   assert.deepEqual(K.merge('produkt', product('p1', 'Bulle'), null, product('p1', 'Bulle', { price: 40 })), product('p1', 'Bulle', { price: 40 }));
   assert.deepEqual(K.merge('produkt', product('p1', 'Bulle'), product('p1', 'Bulle', { price: 40 }), null), product('p1', 'Bulle', { price: 40 }));
   assert.equal(K.merge('produkt', product('p1', 'Bulle'), null, null), null);
+  // Ett raderat kvitto kommer inte tillbaka, vilken sida som än raderade det.
+  assert.equal(K.merge('kvitto', undefined, voided, null), null); assert.equal(K.merge('kvitto', undefined, null, voided), null);
   assert.deepEqual(K.merge('ordning', undefined, ['a', 'x', 'b'], ['b', 'a', 'c']), ['b', 'a', 'c', 'x']);
 });
 
@@ -419,7 +424,7 @@ test('synk: en enhet som har tappat det mesta raderar inte hos de andra, men Rad
   assert.equal(b.state.receipts.length, 0); assert.equal(got.removed.length, 30); assert.equal(got.removed[0][1].total, 30);
   assert.ok(a.idle() && b.idle());
   // Några få borttagna stoppas aldrig.
-  const c = device(g, 'c', emptyState({ products: Array.from({ length: 12 }, (_, i) => product('p' + i, 'P' + i)) }), { nollstall: true }); c.sync();
+  const c = device(g, 'c', emptyState({ products: Array.from({ length: 12 }, (_, i) => product('p' + i, 'P' + i)) }), { nollstall: 'm1' }); c.sync();
   c.state.products.splice(0, 5); assert.equal(c.sync().blocked, false); assert.equal(live(g).filter((k) => k.startsWith('produkt|')).length, 7);
 });
 
@@ -448,9 +453,9 @@ test('synk: Börja om tål ett tappat svar, och de andra får veta att kassan ä
   const a = device(g, 'a', emptyState({ preorders: [order()], nextPreorderNr: 2 })); a.sync();
   const b = device(g, 'b'); b.sync({ pull: true });
   b.state.preorders.push(order({ id: 'o2', nr: b.S.poolB.shift() }));
-  const state = b.state; const again = device(g, 'b', state, { nollstall: true }); again.S.serie = b.S.serie;
+  const state = b.state; const again = device(g, 'b', state, { nollstall: 'm1' }); again.S.serie = b.S.serie;
   again.sync({ lose: true });
-  assert.equal(again.S.nollstall, true);
+  assert.equal(again.S.nollstall, 'm1');
   again.sync();
   assert.equal(again.S.nollstall, undefined); assert.ok(again.idle());
   assert.deepEqual(live(g).filter((k) => k.startsWith('order|')).sort(), ['order|o1', 'order|o2']);
@@ -511,4 +516,129 @@ test('skriptet: en delad kassa som blivit för stor sparas inte halvt', () => {
   assert.equal(r.ok, false); assert.match(r.error, /full/);
   assert.equal(sharedFile(g).content, before); assert.equal(g.locks(), 0);
   assert.equal(a.sync().reset, false); assert.ok(a.idle());   // delningen fungerar som förut efteråt
+});
+
+test('synk: betalning, makulering och avbokning medan delningen var avstängd följer med när enheten går med igen', () => {
+  const g = google();
+  const a = device(g, 'a', emptyState({ preorders: [order(), order({ id: 'o2', nr: 2 }), order({ id: 'o3', nr: 3 }), order({ id: 'o4', nr: 4 })], receipts: [receipt()], nextPreorderNr: 5, nextReceiptNr: 2 })); a.sync();
+  const b = device(g, 'b'); b.sync({ pull: true });
+  K.off(b.S);
+  const po = (d, id) => d.state.preorders.find((o) => o.id === id);
+  // B, avstängd: tar betalt för o1, makulerar kvitto 1, avbokar o2 och tar betalt för o4.
+  pay(b, po(b, 'o1'), 'rb1', '2026-12-06T09:00:00.000Z');
+  voidIt(b, b.state.receipts.find((r) => r.id === 'r1'), '2026-12-06T09:05:00.000Z');
+  Object.assign(po(b, 'o2'), { status: 'avbokad', updatedAt: '2026-12-06T09:10:00.000Z' });
+  pay(b, po(b, 'o4'), 'rb4', '2026-12-06T09:20:00.000Z');
+  // A under tiden: ny anteckning på o3, och tar också betalt för o4, tidigare än B.
+  Object.assign(po(a, 'o3'), { note: 'Glutenfri', updatedAt: '2026-12-06T08:00:00.000Z' });
+  pay(a, po(a, 'o4'), 'ra4', '2026-12-06T08:30:00.000Z'); a.sync();
+  const res = rejoin(b);
+  assert.equal(po(b, 'o1').payment, 'betald'); assert.equal(po(b, 'o1').receiptId, 'rb1');
+  assert.equal(b.state.receipts.find((r) => r.id === 'r1').status, 'makulerad');
+  assert.equal(po(b, 'o2').status, 'avbokad'); assert.equal(po(b, 'o3').note, 'Glutenfri');
+  // o4 är betald på båda: det senaste kvittot gäller, och kassan får veta om det andra.
+  assert.equal(po(b, 'o4').receiptId, 'rb4'); assert.equal(res.doubles.length, 1);
+  assert.deepEqual([res.doubles[0].keep, res.doubles[0].extra], [po(b, 'o4').receiptNr, a.state.receipts.find((r) => r.id === 'ra4').nr]);
+  assert.equal(b.state.receipts.length, 4);
+  a.sync(); b.sync();
+  assert.ok(a.idle() && b.idle()); assert.deepEqual(view(a), view(b));
+  assert.equal(po(a, 'o1').receiptId, 'rb1'); assert.equal(po(a, 'o2').status, 'avbokad');
+  assert.equal(a.state.receipts.find((r) => r.id === 'r1').status, 'makulerad');
+});
+
+test('merge: två olika kvitton på samma beställning, det senast betalda gäller', () => {
+  // Den ena sidan har ett gammalt kvitto och en ny anteckning. Den andra har makulerat det kvittot och tagit betalt igen.
+  const local = order({ payment: 'betald', receiptId: 'x', receiptNr: 1, paidAt: '2026-12-06T08:00:00.000Z', note: 'Ring först', updatedAt: '2026-12-06T12:00:00.000Z' });
+  const remote = order({ payment: 'betald', receiptId: 'y', receiptNr: 2, paidAt: '2026-12-06T10:00:00.000Z', updatedAt: '2026-12-06T10:00:00.000Z' });
+  const info = {}; const m = K.merge('order', undefined, local, remote, info);
+  assert.equal(m.receiptId, 'y'); assert.equal(m.receiptNr, 2); assert.equal(m.note, 'Ring först');
+  assert.deepEqual(info.double, { keep: 2, extra: 1 });
+  assert.equal(K.merge('order', undefined, remote, local).receiptId, 'y');
+});
+
+test('synk: hela sortimentet kan bytas ut och en kategori med många produkter tas bort', () => {
+  const g = google();
+  const products = Array.from({ length: 40 }, (_, i) => product('p' + String(i).padStart(2, '0'), 'P' + i, { categoryId: i < 30 ? 'c1' : 'c2' }));
+  const a = device(g, 'a', emptyState({ products, categories: [{ id: 'c1', name: 'Bullar' }, { id: 'c2', name: 'Kakor' }], receipts: [receipt()], nextReceiptNr: 2 })); a.sync();
+  const b = device(g, 'b'); b.sync({ pull: true });
+  // Kategorin Bullar tas bort med sina 30 produkter.
+  a.state.products = a.state.products.filter((p) => p.categoryId !== 'c1'); a.state.categories = a.state.categories.filter((c) => c.id !== 'c1');
+  assert.equal(a.sync().blocked, false); b.sync();
+  assert.equal(b.state.products.length, 10); assert.equal(b.state.categories.length, 1);
+  // Importen ersätter hela sortimentet.
+  a.state.products = [product('n1', 'Ny bulle', { categoryId: 'n' }), product('n2', 'Ny kaka', { categoryId: 'n' })]; a.state.categories = [{ id: 'n', name: 'Nytt' }];
+  assert.equal(a.sync().blocked, false); b.sync();
+  assert.deepEqual(b.state.products.map((p) => p.id), ['n1', 'n2']); assert.deepEqual(b.state.categories.map((c) => c.id), ['n']);
+  assert.equal(b.state.receipts.length, 1); assert.ok(a.idle() && b.idle()); assert.deepEqual(view(a), view(b));
+});
+
+test('synk: Radera kvitton medan ett anrop är på väg går ändå fram', () => {
+  const g = google();
+  const receipts = Array.from({ length: 30 }, (_, i) => receipt({ id: 'r' + i, nr: i + 1 }));
+  const a = device(g, 'a', emptyState({ receipts, nextReceiptNr: 31 })); a.sync();
+  const b = device(g, 'b'); b.sync({ pull: true });
+  a.sync({ during: (d) => { d.state.receipts = []; d.S.massOk = true; } });   // kassören raderar medan kassan väntar på svar
+  assert.equal(a.S.massOk, true); assert.equal(a.state.receipts.length, 0);
+  const res = a.sync();
+  assert.equal(res.blocked, false); assert.equal(a.S.massOk, undefined); assert.equal(a.state.receipts.length, 0);
+  b.sync(); assert.equal(b.state.receipts.length, 0);
+  assert.equal(live(g).filter((k) => k.startsWith('kvitto|')).length, 0);
+});
+
+test('synk: ett raderat kvitto kommer inte tillbaka när en annan enhet hade ändrat det', () => {
+  const g = google();
+  const receipts = Array.from({ length: 12 }, (_, i) => receipt({ id: 'r' + i, nr: i + 1 }));
+  const a = device(g, 'a', emptyState({ receipts, nextReceiptNr: 13 })); a.sync();
+  const b = device(g, 'b'); b.sync({ pull: true });
+  a.state.receipts = []; a.state.nextReceiptNr = 1; a.S.massOk = true; a.sync();   // Radera kvitton på A
+  voidIt(b, b.state.receipts[3], '2026-12-06T09:00:00.000Z');                       // B makulerar ett av dem utan att veta om det
+  const res = b.sync();
+  assert.equal(b.state.receipts.length, 0); assert.equal(res.removed.length, 12);
+  a.sync(); assert.equal(a.state.receipts.length, 0);
+  assert.equal(live(g).filter((k) => k.startsWith('kvitto|')).length, 0); assert.ok(a.idle() && b.idle());
+});
+
+test('synk: Börja om som skickas två gånger tömmer inte det en annan enhet har hunnit lägga till', () => {
+  const g = google();
+  const first = device(g, 'a', emptyState({ preorders: [order()], nextPreorderNr: 2 })); first.sync();
+  const a = device(g, 'a', first.state, { nollstall: 'märke-1' });
+  a.sync({ lose: true });                                       // skriptet började om, svaret kom aldrig fram
+  const b = device(g, 'b'); b.sync({ pull: true });             // B går med i den nya delade kassan
+  b.state.preorders.push(order({ id: 'o2', nr: b.S.poolB.shift(), name: 'B ny' })); b.sync();
+  const res = a.sync();                                         // A skickar samma Börja om igen
+  assert.equal(res.reset, false); assert.equal(a.S.nollstall, undefined);
+  assert.deepEqual(a.state.preorders.map((o) => o.id).sort(), ['o1', 'o2']);
+  assert.equal(b.sync().reset, false); assert.ok(live(g).includes('order|o2'));
+  assert.ok(a.idle() && b.idle()); assert.deepEqual(view(a), view(b));
+  // Ett nytt Börja om har ett nytt märke, och då töms den delade kassan.
+  const again = device(g, 'a', a.state, { nollstall: 'märke-2' }); again.sync();
+  assert.equal(b.sync().reset, true);
+});
+
+test('nummer: beställningar som fått samma nummer medan delningen var avstängd får nya', () => {
+  const g = google();
+  const a = device(g, 'a', emptyState({ preorders: [order()], nextPreorderNr: 2 })); a.sync();
+  const b = device(g, 'b'); b.sync({ pull: true });
+  K.off(b.S);
+  // B är avstängd och räknar själv: B2 till B9. A tar under tiden emot fem beställningar med nummer från skriptet.
+  for (let i = 0; i < 8; i++) b.state.preorders.push(order({ id: 'b' + i, nr: 2 + i, name: 'B' + i, created: `2026-12-06T10:0${i}:00.000Z` }));
+  b.state.nextPreorderNr = 10;
+  for (let i = 0; i < 5; i++) { if (!a.S.poolB.length) a.sync(); a.state.preorders.push(order({ id: 'a' + i, nr: K.takeB(a.state, a.S), name: 'A' + i })); }
+  a.sync();
+  const before = Object.fromEntries(a.state.preorders.map((o) => [o.id, o.nr]));
+  const clash = b.state.preorders.filter((o) => o.id.startsWith('b') && Object.values(before).includes(o.nr)).length;
+  assert.ok(clash > K.POOL, 'testet behöver fler krockar än reserven räcker till');
+  const res = rejoin(b);
+  assert.equal(res.renumbered.length, clash); assert.equal(b.S.resync, undefined);
+  a.sync(); b.sync();
+  const nrs = a.state.preorders.map((o) => o.nr);
+  assert.equal(nrs.length, 14); assert.equal(new Set(nrs).size, 14);
+  for (const o of a.state.preorders) if (before[o.id]) assert.equal(o.nr, before[o.id]);   // de som redan delades behöll sina nummer
+  assert.ok(a.idle() && b.idle()); assert.deepEqual(view(a), view(b));
+  // Två som skriptet redan har sett: den som skapades först behåller numret.
+  const st = emptyState({ preorders: [order({ id: 'x', nr: 5, created: '2026-12-02T10:00:00.000Z' }), order({ id: 'y', nr: 5, created: '2026-12-01T10:00:00.000Z' })] });
+  const S = Object.assign(K.fresh('z'), { poster: { 'order|x': [1, 'h'], 'order|y': [2, 'h'] }, poolB: [5, 9] });
+  assert.deepEqual(K.renumber(st, S), { done: [['x', 5, 9]], left: 0 });
+  assert.deepEqual(K.renumber(st, S), { done: [], left: 0 });
+  st.preorders.push(order({ id: 'w', nr: 9 })); assert.deepEqual(K.renumber(st, S), { done: [], left: 1 });   // reserven är slut
 });

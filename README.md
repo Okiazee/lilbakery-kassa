@@ -240,14 +240,23 @@ Så fungerar det:
   töms kassan, så att den inte betalas två gånger.
 - **Stänga av och slå på igen:** en enhet som slutar dela behåller sin kassa.
   Slås delningen på igen mot samma delade kassa hämtas den, och det som bara
-  finns på enheten skickas upp. Inget ersätts. Har samma sak ändrats på båda
-  håll gäller den delade kassans version.
+  finns på enheten skickas upp. Inget ersätts. Kvitton, beställningar och
+  dagsavslut som har ändrats på båda håll slås ihop, så en betalning, makulering
+  eller avbokning som gjordes medan delningen var av följer med. För produkter,
+  rabattkoder och inställningar gäller den delade kassans version. Har två
+  beställningar fått samma nummer under tiden får den ena ett nytt, och kassan
+  säger till.
 - **Skydd mot att radera av misstag:** en enhet raderar bara hos de andra det
-  som kassören själv har tagit bort. Saknar en enhet plötsligt det mesta av
-  kassan, till exempel efter ett fel i webbläsarens lagring, hämtas allt tillbaka
-  från den delade kassan i stället. Stämmer inte enhetens kassa med den delade
-  stängs delningen av på enheten och kassan säger till.
-- Ha kassan öppen i en flik per enhet. Öppnas den i två flikar laddas den ena om.
+  som kassören själv har tagit bort. Saknar en enhet plötsligt de flesta kvitton
+  och beställningar, till exempel efter ett fel i webbläsarens lagring, hämtas
+  allt tillbaka från den delade kassan i stället. Stämmer inte enhetens kassa
+  med den delade stängs delningen av på enheten och kassan säger till. Ett
+  raderat kvitto kommer aldrig tillbaka från en annan enhet.
+- Ha kassan öppen i en flik per enhet. Öppnas den i två flikar eller fönster
+  samtidigt spärras den flik som inte sparade senast, tills den laddas om.
+  Annars skulle flikarna skriva över varandra.
+- Ändras en beställning på en annan enhet medan dess ruta är öppen sparas inget
+  från rutan. Kassan säger till, och rutan får öppnas igen.
 - Den gemensamma kassan ligger i filen `kassa-delad.json` i mappen
   *lil'bakery Kassa* på Drive. Rör den inte för hand.
 - *Återställ från kopia* och *Hämta senaste kopian* går inte när kassan delas.
