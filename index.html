@@ -471,11 +471,12 @@ select.input { appearance: none; -webkit-appearance: none; background-image: lin
 </div>
 <script src="rabatt.js"></script>
 <script src="bestallning.js"></script>
+<script src="synk.js"></script>
 <script>
 (() => {
 'use strict';
-const APP_VERSION = '1.11.1';
-const APP_DATE = '2026-11-01';
+const APP_VERSION = '1.12.0';
+const APP_DATE = '2026-12-06';
 const STORE_KEY = 'lilbakery.kassa.v1';
 const VAT_RATES = [6, 12, 25, 0];
 const CAT_COLORS = ['butter', 'pink', 'peach', 'blue', 'mint', 'lavender'];
@@ -615,12 +616,31 @@ function load() {
   return seedState();
 }
 let state = load();
+// Flera enheter: läget S sparas för sig och följer inte med i säkerhetskopian. Se avsnittet Flera enheter längre ner.
+const KS = KassaSynk; const SYNK_KEY = 'lilbakery.kassa.synk.v1';
+let synkTimer = null; let synkBusy = false; let synkAgain = false; let synkLast = 0;
+let stateOnDisk = true;   // gick kassan att spara senast?
+let staleTab = false;     // kassan har ändrats i en annan flik, den här behöver laddas om
+let synkBootMsg = '';
+let S = (() => { try { const raw = localStorage.getItem(SYNK_KEY); if (raw) return KS.migrate(JSON.parse(raw)); } catch (e) { /* börjar om */ } return KS.fresh(uid() + uid()); })();
+// Hör kassans data inte ihop med synkläget, t.ex. om lagringen har rensats, stängs delningen av så att inget raderas hos de andra.
+// Är kassans data äldre än synkläget (en sparning gick inte fram) jämförs allt med skriptet på nytt.
+if (S.on && (state.meta.synkDb || null) !== (S.db || null)) {
+  KS.off(S); synkBootMsg = 'Delningen med andra enheter har stängts av, eftersom kassan på den här enheten inte stämde med den delade kassan. Inget har raderats. Slå på delningen igen under Inställningar, Flera enheter.';
+  try { localStorage.setItem(SYNK_KEY, JSON.stringify(S)); } catch (e) { /* lagringen är full */ }
+} else if (S.on && (state.meta.rev || 0) < (S.stateRev || 0)) {
+  KS.forget(S); try { localStorage.setItem(SYNK_KEY, JSON.stringify(S)); } catch (e) { /* lagringen är full */ }
+}
+function touchSynk(now) { if (!S.on || staleTab) return; clearTimeout(synkTimer); synkTimer = setTimeout(() => synkRun().catch(() => {}), now ? 200 : 1500); }
 if (state.meta.menuUpgraded) { delete state.meta.menuUpgraded; save(); setTimeout(() => { toast(state.products.some((x) => x.price == null) ? 'Sortimentet är uppdaterat till pop-up-menyn. Tryck på plattorna och sätt priserna.' : 'Sortimentet är uppdaterat till pop-up-menyn', 'ok', { duration: 9000 }); touchBackup(); }, 800); }
 const ui = { view: 'kassa', cat: 'all', search: '', cartOpen: false, kvittoDay: dayKey(), kvittoAll: false, kvittoSearch: '', closeDay: dayKey(), poSearch: '', poShowAllPaid: false, editOrder: false, prodTab: 'produkter', poFilter: 'aktuella', poPrevFilter: null, poCal: false, poMonth: null, poDay: null };
 let installPrompt = null;
 function save() {
-  try { state.meta.lastChange = new Date().toISOString(); localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
-  catch (e) { toast('Kunde inte spara. Lagringen är full eller blockerad.', 'bad'); }
+  state.meta.lastChange = new Date().toISOString(); state.meta.rev = (Number(state.meta.rev) || 0) + 1;
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); stateOnDisk = true; }
+  catch (e) { stateOnDisk = false; toast('Kunde inte spara. Lagringen är full eller blockerad.', 'bad'); }
+  touchSynk();
+  return stateOnDisk;
 }
 
 // ---------- Cart maths ----------
@@ -739,7 +759,7 @@ function cartInner() {
   const t = cartTotals(); const lines = state.cart.lines; const std = state.settings.momsStandard;
   const rows = lines.map((l, i) => `<div class="line"><div class="line-name">${esc(l.name)}<small>${kr(l.price)}${l.vat !== std ? ` · moms ${l.vat} %` : ''}</small></div><div class="qty"><button class="qty-btn" data-action="dec" data-i="${i}" aria-label="Minska antal">−</button><span>${l.qty}</span><button class="qty-btn" data-action="inc" data-i="${i}" aria-label="Öka antal">+</button></div><div class="line-sum">${kr(l.price * l.qty)}</div></div>`).join('');
   const po = linkedPreorder();
-  return `<div class="cart-head"><div><span class="cart-title">Köp</span> <span class="cart-nr">#${state.nextReceiptNr}</span>${po ? `<span class="cart-po">Beställning B${po.nr} · ${esc(po.name)}</span>` : ''}</div><div class="cart-head-btns">${lines.length ? '<button class="btn ghost small" data-action="clear-cart">Töm</button>' : ''}<button class="btn ghost small cart-close" data-action="close-cart">Stäng</button></div></div>
+  return `<div class="cart-head"><div><span class="cart-title">Köp</span> <span class="cart-nr">#${receiptNrNow()}</span>${po ? `<span class="cart-po">Beställning B${po.nr} · ${esc(po.name)}</span>` : ''}</div><div class="cart-head-btns">${lines.length ? '<button class="btn ghost small" data-action="clear-cart">Töm</button>' : ''}<button class="btn ghost small cart-close" data-action="close-cart">Stäng</button></div></div>
   <div class="cart-lines">${rows || '<div class="empty small">Tryck på en produkt för att lägga till den i köpet.</div>'}</div>
   <div class="cart-foot">
     <div class="cart-tools"><button class="btn small" data-action="custom">Eget belopp</button><button class="btn small ${t.discount ? 'is-on' : ''}" data-action="discount" ${lines.length ? '' : 'disabled'}>${t.discount ? `Rabatt −${kr(t.discount.amount)}` : 'Rabatt'}</button></div>
@@ -883,11 +903,13 @@ function preorderFromCart() {
     footer: `<button class="btn ghost" data-close>Avbryt</button><button class="btn primary" data-ok>${po ? 'Spara ändringarna' : 'Spara beställning'}</button>` });
   const el = m.el; poBindEnter(el);
   $('[data-ok]', el).addEventListener('click', () => {
+    // Kassan kan ha tömts medan rutan var öppen, om beställningen ändrades på en annan enhet.
+    if (!state.cart.lines.length || linkedPreorder() !== po) { m.close(); toast('Kassan ändrades medan rutan var öppen. Inget sparades.', 'bad', { duration: 6000 }); return; }
     const f = poReadFields(el); if (!f.name) { toast('Skriv kundens namn', 'bad'); $('#po-name', el).focus(); return; }
     const lines = state.cart.lines.map((l) => ({ ...l })); const discount = state.cart.discount ? { ...state.cart.discount } : null;
     let o = po;
     if (o) { if (o.pickupDate !== f.pickupDate || o.pickupTime !== f.pickupTime) o.icsSeq += 1; Object.assign(o, f, { lines, discount, updatedAt: new Date().toISOString() }); KO.log(o, 'Varor ändrade i kassan'); }
-    else { o = KO.migrate({ id: uid(), nr: state.nextPreorderNr, created: new Date().toISOString(), status: 'bekraftad', payment: 'obetald', kind: 'hamtning', ...f, lines, discount }); KO.log(o, 'Skapad i kassan'); state.nextPreorderNr += 1; state.preorders.push(o); }
+    else { const nr = takeOrderNr(); if (nr === null) return; o = KO.migrate({ id: uid(), nr, created: new Date().toISOString(), status: 'bekraftad', payment: 'obetald', kind: 'hamtning', ...f, lines, discount }); KO.log(o, 'Skapad i kassan'); state.preorders.push(o); }
     state.cart = { lines: [], discount: null }; save(); touchBackup(); m.close();
     setCartOpen(false); updateCart(); renderNav();
     if (po) toast(`Beställning B${o.nr} är uppdaterad`);
@@ -922,7 +944,7 @@ function confirmPaymentDialog(o) {
     footer: `<button class="btn ghost" data-close>Avbryt</button><button class="btn primary" data-ok>Bekräfta betalning</button>` });
   const el = m.el;
   $('[data-ok]', el).addEventListener('click', () => {
-    if (!KO.canPay(o)) { m.close(); return; }
+    if (findPo(o.id) !== o || !KO.canPay(o) || orderTotals(o).total !== t.total) { m.close(); toast('Beställningen har ändrats på en annan enhet. Öppna den igen.', 'bad', { duration: 6000 }); render(); return; }
     const given = $('#cp-given', el).checked; const now = new Date();
     const receipt = newReceipt(t, o.lines.map((l) => ({ ...l, price: Number(l.price) })), method, t.total, o, now);
     Object.assign(o, { status: given ? 'utlamnad' : 'bekraftad', payment: 'betald', paidAt: receipt.ts, updatedAt: receipt.ts, receiptId: receipt.id, receiptNr: receipt.nr });
@@ -938,6 +960,7 @@ async function deliverOrder(o) {
   const paid = o.payment === 'betald';
   const text = paid ? `Beställningen för <b>${esc(o.name)}</b> är betald${o.receiptNr ? ` med kvitto #${o.receiptNr}` : ''} och markeras som utlämnad.` : `Beställningen för <b>${esc(o.name)}</b> markeras som utlämnad. Den faktureras, så inget kvitto skapas i kassan. Skapa fakturan i fakturaappen.`;
   if (!(await confirmDialog({ title: `Lämna ut B${o.nr}`, text, ok: 'Markera utlämnad' }))) return;
+  if (findPo(o.id) !== o || !KO.isOpen(o)) { toast('Beställningen har ändrats på en annan enhet.', 'bad'); render(); return; }
   o.status = 'utlamnad'; o.deliveredAt = new Date().toISOString(); o.updatedAt = o.deliveredAt; KO.log(o, paid ? 'Utlämnad' : 'Utlämnad, faktureras');
   save(); touchBackup(); render(); toast(paid ? `B${o.nr} är utlämnad` : `B${o.nr} är utlämnad. Kom ihåg fakturan.`);
 }
@@ -952,6 +975,7 @@ function productPicker(onPick) {
 function orderDialog(id) {
   const existing = id ? findPo(id) : null; if (id && !existing) return;
   const d = existing ? JSON.parse(JSON.stringify(existing)) : KO.migrate({ id: uid(), nr: null, status: 'ny', payment: 'obetald', created: new Date().toISOString(), lines: [] });
+  const opened = existing ? JSON.parse(JSON.stringify(existing)) : null;   // som beställningen såg ut när rutan öppnades
   const locked = !!existing && state.cart.preorderId === existing.id; const closed = !!existing && !KO.isOpen(existing);
   const paid = !!existing && existing.payment === 'betald'; const ro = locked || closed || paid;
   const m = openModal({ title: existing ? `Beställning B${existing.nr}` : 'Ny beställning', cls: 'wide', body: `
@@ -1065,9 +1089,11 @@ function orderDialog(id) {
       if (existing.pickupDate !== f.pickupDate || existing.pickupTime !== f.pickupTime) d.icsSeq = (Number(d.icsSeq) || 0) + 1;
       Object.assign(d, f, { updatedAt: now });
       if (locked) { d.lines = existing.lines; d.discount = existing.discount; }
-      KO.log(d, 'Ändrad'); Object.assign(existing, d);
+      KO.log(d, 'Ändrad');
+      if (S.on) KS.put(state, 'order|' + existing.id, KO.migrate(KS.merge('order', opened, d, existing))); else Object.assign(existing, d);
     } else {
-      Object.assign(d, f, { nr: state.nextPreorderNr, created: now }); state.nextPreorderNr += 1;
+      const nr = takeOrderNr(); if (nr === null) return;
+      Object.assign(d, f, { nr, created: now });
       KO.log(d, 'Skapad'); state.preorders.push(d);
     }
     save(); touchBackup(); m.close(); render(); saved = true;
@@ -1078,10 +1104,12 @@ function orderDialog(id) {
   $('[data-cancel]', el)?.addEventListener('click', async () => {
     m.close();
     if (!(await confirmDialog({ title: `Avboka B${existing.nr}`, text: `Beställningen för <b>${esc(existing.name)}</b> avbokas. Den finns kvar under Avbokade och kan återöppnas.`, ok: 'Avboka', danger: true }))) return;
+    if (findPo(existing.id) !== existing) { toast('Beställningen har tagits bort på en annan enhet.', 'bad'); render(); return; }
     existing.status = 'avbokad'; existing.icsSeq += 1; existing.updatedAt = new Date().toISOString(); KO.log(existing, 'Avbokad');
     save(); touchBackup(); render(); toast(`Beställning B${existing.nr} är avbokad`);
   });
   $('[data-reopen]', el)?.addEventListener('click', () => {
+    if (findPo(existing.id) !== existing) { m.close(); toast('Beställningen har tagits bort på en annan enhet.', 'bad'); render(); return; }
     existing.status = KO.missingPrices(existing) || !existing.lines.length ? 'ny' : 'bekraftad'; existing.icsSeq += 1; existing.updatedAt = new Date().toISOString(); KO.log(existing, 'Återöppnad');
     save(); touchBackup(); m.close(); render(); toast(`Beställning B${existing.nr} är öppen igen`);
   });
@@ -1743,7 +1771,7 @@ function renderInstallningar() {
         <div class="btn-row"><button class="btn" data-action="set-pin">${s.pin ? 'Byt PIN-kod' : 'Sätt PIN-kod'}</button>${s.pin ? '<button class="btn ghost" data-action="remove-pin">Ta bort PIN-kod</button>' : ''}</div>
       </div>
       <div class="card"><h2>Säkerhetskopia</h2>
-        <p class="fine">All data ligger bara på den här enheten: ${state.receipts.length} kvitton, ${state.closings.length} dagsavslut och ${state.products.length} produkter. Ta en kopia efter varje försäljningsdag.</p>
+        <p class="fine">${S.on ? 'Kassan delas med andra enheter genom ditt Google-konto. På den här enheten finns' : 'All data ligger bara på den här enheten:'} ${state.receipts.length} kvitton, ${state.closings.length} dagsavslut och ${state.products.length} produkter. Ta en kopia efter varje försäljningsdag.</p>
         <div class="btn-row"><button class="btn primary" data-action="backup">Spara säkerhetskopia</button><button class="btn" data-action="restore">Återställ från kopia</button></div>
         <hr style="border:0;border-top:1px solid var(--line);margin:14px 0">
         <div class="btn-row"><button class="btn danger-ghost" data-action="wipe">Radera alla kvitton och dagsavslut</button></div>
@@ -1766,9 +1794,26 @@ function renderInstallningar() {
             <li>Ändrar du skriptet senare: Distribuera, <b>Hantera distributioner</b>, pennan, Version: <b>Ny version</b>, Distribuera. Adressen förblir densamma.</li>
             <li><b>Mejla kvitton:</b> har du kopplat Drive före version 1.6, ersätt koden i skriptet med den nya nedan, spara, och gör en ny version enligt punkten ovan. Godkänn att skriptet får skicka e-post. Testa anslutningen visar sedan att kvitton kan mejlas.</li>
           </ol>
-          <p class="fine">Kopiorna hamnar i mappen <b>lil'bakery Kassa</b> på din Drive: senaste kopian, en kopia per dag och dagsavsluten som CSV. Skriptet är version 5 och används också av fakturaappen, som sparar sina kopior i undermappen <b>Fakturor</b>. Det lägger även beställningarna i Google Kalender, se kortet nedan.</p>
+          <p class="fine">Kopiorna hamnar i mappen <b>lil'bakery Kassa</b> på din Drive: senaste kopian, en kopia per dag och dagsavsluten som CSV. Skriptet är version 6 och används också av fakturaappen, som sparar sina kopior i undermappen <b>Fakturor</b>. Det lägger även beställningarna i Google Kalender, se kortet nedan.</p>
           <div class="btn-row"><button class="btn" data-action="copy-script">Kopiera skriptet</button></div>
           <pre class="code" id="drive-script">${esc(driveScriptText())}</pre>
+        </details>
+      </div>
+      <div class="card"><h2>Flera enheter</h2>
+        <p class="fine">Flera enheter kan använda samma kassa samtidigt, till exempel en iPad och en telefon. Beställningar, kvitton, dagsavslut, produkter, rabattkoder och företagsuppgifter delas genom skriptet i ditt Google-konto. Varje enhet fungerar utan internet och skickar sina ändringar när nätet är tillbaka. Beställningarnas nummer kommer från skriptet, så utan internet kan en enhet lägga upp tre nya beställningar. Försäljning och kvitton har ingen sådan gräns.</p>
+        <div id="synk-status" class="status-line ${synkStatus().cls}">${esc(synkStatus().text)}</div>
+        <label class="check"><input type="checkbox" data-role="synk-on" ${S.on ? 'checked' : ''}> Dela kassan med andra enheter</label>
+        <div class="btn-row" style="margin-top:10px"><button class="btn" data-action="synk-now">Synka nu</button></div>
+        <details class="howto"><summary>Så delar du kassan med en enhet till</summary>
+          <ol class="steps">
+            <li>Uppdatera skriptet till <b>version 6</b>: tryck <b>Kopiera skriptet</b> under Google Drive, klistra in det i ditt projekt på <b>script.google.com</b>, spara, och gör en ny version av distributionen.</li>
+            <li>Bocka i <b>Dela kassan med andra enheter</b> här, på enheten som har alla kvitton och beställningar. Dess kassa blir den gemensamma.</li>
+            <li>Öppna kassan på den andra enheten och fyll i samma <b>adress</b> och <b>nyckel</b> under Google Drive. Tryck Testa anslutningen.</li>
+            <li>Bocka i <b>Dela kassan med andra enheter</b> även där. Enheten hämtar den gemensamma kassan.</li>
+          </ol>
+          <p class="fine">Kvittonumren hålls isär: den första enheten fortsätter med #1, #2, #3, och nästa enhet får en bokstav framför, #A1, #A2. Beställningarnas nummer delas ut av skriptet, så att två beställningar aldrig får samma. Ändrar två enheter samma beställning samtidigt slås ändringarna ihop. PIN-kod, Google Drive och Google Kalender ställs in på varje enhet för sig. Låt bara en enhet synka till kalendern.</p>
+          <p class="fine">Har den delade kassan blivit fel, till exempel om fel enhet delade först, kan du börja om. Då ersätts den med kassan på den här enheten.</p>
+          <div class="btn-row"><button class="btn danger-ghost" data-action="synk-reset">Börja om från den här enheten</button></div>
         </details>
       </div>
       <div class="card"><h2>Google Kalender</h2>
@@ -1780,7 +1825,7 @@ function renderInstallningar() {
         <details class="howto"><summary>Så slår du på kalendern, görs en gång på datorn</summary>
           <ol class="steps">
             <li>Koppla Google Drive enligt kortet ovan, om du inte redan gjort det.</li>
-            <li>Tryck <b>Kopiera skriptet</b> under Google Drive. Öppna ditt projekt på <b>script.google.com</b>, markera all kod, klistra in den nya och spara med Ctrl+S. Det är version 5.</li>
+            <li>Tryck <b>Kopiera skriptet</b> under Google Drive. Öppna ditt projekt på <b>script.google.com</b>, markera all kod, klistra in den nya och spara med Ctrl+S. Det är version 6.</li>
             <li>Välj funktionen <b>godkann</b> i listan i verktygsraden och tryck <b>Kör</b>. Godkänn att skriptet får hantera dina kalendrar: välj kontot, <b>Avancerat</b>, <i>Fortsätt till projektet</i>, <b>Tillåt</b>.</li>
             <li>Distribuera, <b>Hantera distributioner</b>, pennan, Version: <b>Ny version</b>, Distribuera. Adressen förblir densamma.</li>
             <li>Bocka i rutan ovan. Kalendern <b>${esc(CAL_DEFAULT)}</b> skapas och syns i Google Kalender på alla dina enheter. Där kan du ge den en egen färg.</li>
@@ -1799,7 +1844,7 @@ function renderInstallningar() {
       <div class="card"><h2>Om</h2>
         <div class="kv"><span>Version</span><b>${APP_VERSION} (${APP_DATE})</b></div>
         <div class="kv"><span>Beständig lagring</span><b id="persist-state">${ui.persisted === undefined ? 'okänt' : ui.persisted ? 'ja' : 'nej'}</b></div>
-        <div class="kv"><span>Nästa kvittonummer</span><b>#${state.nextReceiptNr}</b></div>
+        <div class="kv"><span>Nästa kvittonummer</span><b>#${receiptNrNow()}</b></div>
         <div class="btn-row" style="margin-top:10px"><button class="btn primary" data-action="check-update">Sök efter uppdatering</button></div>
         <p class="fine" style="margin-top:10px">Kassan uppdaterar sig själv när den öppnas. Inställningar, produkter och kvitton finns kvar efter en uppdatering, så du behöver aldrig installera om. Tar du bort appen från hemskärmen raderas allt som sparats på enheten. Har det hänt: fyll i Google Drive-uppgifterna och tryck Hämta senaste kopian.</p>
       </div>
@@ -2000,13 +2045,15 @@ function paySwish() {
     ${number ? `<p class="swish-number">Swish till <b>${esc(formatSwish(s.swish))}</b></p><p class="hint" style="text-align:center">Kunden scannar koden med kameran eller i Swish-appen, eller skriver in numret. Bekräfta när betalningen syns i din Swish.</p>` : '<p class="hint">Lägg in ditt Swish-nummer under Inställningar så visas en QR-kod med beloppet ifyllt. Bekräfta när betalningen syns i din Swish.</p>'}`,
     footer: `<button class="btn ghost" data-close>Avbryt</button><button class="btn pay swish big" data-ok>Betalning mottagen</button>` });
   $('[data-ok]', m.el).addEventListener('click', () => { m.close(); finalizeSale('swish', t.total); });
-  if (number) swishQrSvg(number, t.total, `${s.foretag} kvitto ${state.nextReceiptNr}`).then((svg) => { const box = $('#swish-qr', m.el); if (box) box.innerHTML = svg; })
+  if (number) swishQrSvg(number, t.total, `${s.foretag} kvitto ${receiptNrNow()}`).then((svg) => { const box = $('#swish-qr', m.el); if (box) box.innerHTML = svg; })
     .catch(() => { const box = $('#swish-qr', m.el); if (box) box.innerHTML = '<p class="hint">QR-koden kunde inte skapas. Kunden kan swisha till numret nedan.</p>'; });
 }
 function newReceipt(t, lines, payment, received, po, now) {
-  return { id: uid(), nr: state.nextReceiptNr, ts: now.toISOString(), day: dayKey(now), lines: lines.map((l) => ({ ...l })), discount: t.discount, gross: t.gross, total: t.total, vatLines: t.vatLines, payment, received: payment === 'kontant' ? r2(received) : t.total, change: payment === 'kontant' ? r2(received - t.total) : 0, status: 'ok', voided: null, preorder: po ? { id: po.id, nr: po.nr, name: po.name } : null };
+  return { id: uid(), nr: receiptNrNow(), ts: now.toISOString(), day: dayKey(now), lines: lines.map((l) => ({ ...l })), discount: t.discount, gross: t.gross, total: t.total, vatLines: t.vatLines, payment, received: payment === 'kontant' ? r2(received) : t.total, change: payment === 'kontant' ? r2(received - t.total) : 0, status: 'ok', voided: null, preorder: po ? { id: po.id, nr: po.nr, name: po.name } : null };
 }
 function finalizeSale(payment, received) {
+  // Kassan kan ha tömts medan betalrutan var öppen, om beställningen betalades eller ändrades på en annan enhet.
+  if (!state.cart.lines.length) { toast('Kassan är tom. Inget kvitto skapades.', 'bad', { duration: 6000 }); updateCart(); return; }
   const t = cartTotals(); const now = new Date(); const po = linkedPreorder();
   const receipt = newReceipt(t, state.cart.lines, payment, received, po, now);
   if (po) { Object.assign(po, { status: 'utlamnad', payment: 'betald', paidAt: receipt.ts, deliveredAt: receipt.ts, updatedAt: receipt.ts, receiptId: receipt.id, receiptNr: receipt.nr }); KassaOrder.log(po, `Betald med ${paymentName(payment)}, kvitto #${receipt.nr}`, now); }
@@ -2035,7 +2082,7 @@ async function voidReceipt(id) {
   if (!(await requirePin('Makulering kräver PIN'))) return;
   r.status = 'makulerad'; r.voided = { ts: new Date().toISOString(), reason };
   const po = r.preorder && state.preorders.find((o) => o.id === r.preorder.id && o.receiptId === r.id);
-  if (po) { po.status = 'bekraftad'; po.payment = 'obetald'; delete po.paidAt; delete po.receiptId; delete po.receiptNr; delete po.deliveredAt; KassaOrder.log(po, `Kvitto #${r.nr} makulerat, obetald igen`); }
+  if (po) { po.status = 'bekraftad'; po.payment = 'obetald'; delete po.paidAt; delete po.receiptId; delete po.receiptNr; delete po.deliveredAt; po.updatedAt = r.voided.ts; KassaOrder.log(po, `Kvitto #${r.nr} makulerat, obetald igen`); }
   save(); touchBackup(); toast(po ? `Kvitto #${r.nr} makulerat. Beställning B${po.nr} är obetald igen.` : `Kvitto #${r.nr} makulerat`); render();
 }
 
@@ -2046,20 +2093,22 @@ const PREVIEW_MSG = 'Det här är förhandsvisningen på claude.ai, och den får
 function driveConfigured() { return /^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec\/?$/.test((state.settings.driveUrl || '').trim()); }
 function backupObject() { return { app: 'lilbakery-kassa', version: APP_VERSION, exportedAt: new Date().toISOString(), state }; }
 function driveScriptText() {
-  return `// lil'bakery Kassa och Faktura, version 5: sparar säkerhetskopior på Google Drive, mejlar kvitton och fakturor och lägger beställningar i Google Kalender med påminnelse.
+  return `// lil'bakery Kassa och Faktura, version 6: sparar säkerhetskopior på Google Drive, mejlar kvitton och fakturor, lägger beställningar i Google Kalender med påminnelse och delar kassan mellan flera enheter.
 const NYCKEL = '${state.settings.driveKey || ''}';   // samma nyckel i kassans och fakturaappens inställningar
 const MAPP = "lil'bakery Kassa";        // mappen skapas i Min enhet på Google Drive
 const FAKTURAMAPP = 'Fakturor';         // undermapp i MAPP för fakturaappens kopior och PDF:er
 const KALENDER = "lil'bakery beställningar";   // kassans kalender, skapas om den saknas
+const DELAD = 'kassa-delad.json';       // den gemensamma kassan när flera enheter delar den
 
 // Kassan skickar utan app, fakturaappen med app: 'faktura'. Båda mejlar med action: 'mail'.
-// Kassan lägger beställningar i kalendern med action: 'kalender'.
+// Kassan lägger beställningar i kalendern med action: 'kalender' och delar kassan mellan enheter med action: 'synk'.
 function doPost(e) {
   try {
     const data = JSON.parse(e.postData.contents);
     if (data.key !== NYCKEL) return svar({ ok: false, error: 'Fel nyckel' });
     if (data.action === 'mail') return skickaMejl(data);
     if (data.action === 'kalender') return synkaKalender(data);
+    if (data.action === 'synk') return synka(data);
     if (data.app === 'faktura') return sparaFaktura(data);
     if (!data.backup || typeof data.backup !== 'object') return svar({ ok: false, error: 'Kopian saknas' });
     const mapp = hamtaMapp();
@@ -2073,7 +2122,7 @@ function doPost(e) {
 }
 function doGet(e) {
   if (!e.parameter || e.parameter.key !== NYCKEL) return svar({ ok: false, error: 'Fel nyckel' });
-  if (e.parameter.action === 'ping') return svar({ ok: true, mail: true, version: 5, faktura: true, kalender: true, paminnelse: true });
+  if (e.parameter.action === 'ping') return svar({ ok: true, mail: true, version: 6, faktura: true, kalender: true, paminnelse: true, synk: true });
   const faktura = e.parameter.app === 'faktura';
   const mapp = faktura ? hamtaFakturamapp() : hamtaMapp();
   const filer = mapp.getFilesByName(faktura ? 'faktura-backup-senaste.json' : 'kassa-backup-senaste.json');
@@ -2162,6 +2211,81 @@ function hamtaKalender(namn) {
   const finns = CalendarApp.getCalendarsByName(n);
   return finns.length ? finns[0] : CalendarApp.createCalendar(n);
 }
+// Flera enheter delar kassan. Posterna ligger i filen DELAD, var och en med ett löpnummer (seq).
+// En enhet skickar sina ändringar tillsammans med löpnumret den senast såg (bas). Har någon annan hunnit
+// före tas ändringen inte emot. Enheten får då den andras version i svaret och slår ihop dem själv.
+function synka(data) {
+  const props = PropertiesService.getScriptProperties();
+  const sedan = Number(data.sedan) || 0; const nya = data.poster || [];
+  // Snabb väg: enheten har inget att skicka och inget nytt finns att hämta.
+  if (!nya.length && !data.titta && !data.villB && typeof data.serie === 'string' && data.db && data.db === props.getProperty('synk_db') && String(sedan) === props.getProperty('synk_seq')) {
+    return svar({ ok: true, db: data.db, seq: sedan, poster: [], klara: [], nej: [], nyaB: [], serie: data.serie });
+  }
+  const las = LockService.getScriptLock();
+  las.waitLock(25000);   // en enhet i taget
+  try {
+    const d = delad(props); let andrad = false;
+    // Börja om: den gemensamma kassan töms och får nytt id. De andra enheterna märker det och får gå med på nytt.
+    if (data.nollstall && !data.titta) { d.db = { v: 1, id: Utilities.getUuid(), seq: 0, poster: {}, enheter: {}, nastaB: 1 }; props.setProperty('synk_db', d.db.id); andrad = true; }
+    const db = d.db;
+    if (data.titta) {   // bara räkna, inför att en enhet går med
+      const antal = {};
+      Object.keys(db.poster).forEach(function (k) { if (db.poster[k][1] !== null) { const typ = k.split('|')[0]; antal[typ] = (antal[typ] || 0) + 1; } });
+      return svar({ ok: true, db: db.id, seq: db.seq, antal: antal, enheter: Object.keys(db.enheter).length });
+    }
+    if (data.db && data.db !== db.id) return svar({ ok: true, db: db.id, seq: db.seq, bytt: true });   // enheten hör till en äldre delad kassa
+    const enhet = String(data.enhet || '');
+    if (!enhet) return svar({ ok: false, error: 'Enheten saknar id' });
+    // En enhet som tror att den delar först, fast en annan redan har hunnit före, får inte lägga sin kassa ovanpå.
+    if (data.forst && !db.enheter[enhet] && db.seq > 0) return svar({ ok: true, db: db.id, seq: db.seq, upptagen: true });
+    if (!db.enheter[enhet]) { db.enheter[enhet] = { serie: nySerie(db), namn: String(data.namn || '').slice(0, 60), sedan: new Date().toISOString() }; andrad = true; }
+    const klara = []; const nej = []; const egna = {};
+    nya.forEach(function (p) {
+      const k = String(p[0]); const nu = db.poster[k];
+      if (nu && nu[0] !== Number(p[1])) { nej.push(k); return; }
+      db.seq += 1; db.poster[k] = [db.seq, p[2] === undefined ? null : p[2]];   // null = borttagen
+      klara.push([k, db.seq]); egna[k] = true; andrad = true;
+    });
+    // Beställningsnummer delas ut härifrån, så att två enheter aldrig får samma.
+    const minB = Number(data.minB) || 1;
+    if (minB > db.nastaB) { db.nastaB = minB; andrad = true; }
+    const nyaB = []; const vill = Math.min(Math.max(Number(data.villB) || 0, 0), 20);
+    for (let i = 0; i < vill; i++) { nyaB.push(db.nastaB); db.nastaB += 1; andrad = true; }
+    if (andrad) {
+      const text = JSON.stringify(db);
+      // Google Drive tar emot högst 10 MB åt gången. Då sparas inget, hellre än en halv fil.
+      if (text.length > 6000000) return svar({ ok: false, error: 'Den delade kassan är full. Spara en säkerhetskopia och radera gamla kvitton under Inställningar.' });
+      d.fil.setContent(text); props.setProperty('synk_seq', String(db.seq));
+    }
+    const ut = [];
+    Object.keys(db.poster).forEach(function (k) { const p = db.poster[k]; if (p[0] > sedan && !egna[k]) ut.push([k, p[0], p[1]]); });
+    return svar({ ok: true, db: db.id, seq: db.seq, poster: ut, klara: klara, nej: nej, nyaB: nyaB, serie: db.enheter[enhet].serie, enheter: Object.keys(db.enheter).length });
+  } finally { las.releaseLock(); }
+}
+// Filen med den gemensamma kassan. Skapas tom första gången. Läggs den i papperskorgen börjar delningen om från början.
+function delad(props) {
+  let fil = null; const id = props.getProperty('synk_fil');
+  if (id) { try { fil = DriveApp.getFileById(id); if (fil.isTrashed()) fil = null; } catch (err) { fil = null; } }
+  if (!fil) { const it = hamtaMapp().getFilesByName(DELAD); while (it.hasNext() && !fil) { const f = it.next(); if (!f.isTrashed()) fil = f; } }
+  let db;
+  if (fil) db = JSON.parse(fil.getBlob().getDataAsString());
+  else {
+    db = { v: 1, id: Utilities.getUuid(), seq: 0, poster: {}, enheter: {}, nastaB: 1 };
+    fil = hamtaMapp().createFile(DELAD, JSON.stringify(db), MimeType.PLAIN_TEXT);
+  }
+  if (fil.getId() !== id) props.setProperty('synk_fil', fil.getId());
+  if (props.getProperty('synk_db') !== db.id) { props.setProperty('synk_db', db.id); props.setProperty('synk_seq', String(db.seq)); }
+  return { fil: fil, db: db };
+}
+// Kvittonummer: första enheten har 1, 2, 3. Nästa får A1, A2, sedan C, D och så vidare (B är beställningarnas bokstav).
+function nySerie(db) {
+  const ids = Object.keys(db.enheter);
+  if (!ids.length) return '';
+  const tagna = {}; ids.forEach(function (id) { tagna[db.enheter[id].serie] = true; });
+  const bokstaver = 'ACDEFGHJKLMNPRSTUVXYZ';
+  for (let i = 0; i < bokstaver.length; i++) if (!tagna[bokstaver[i]]) return bokstaver[i];
+  return 'Q' + ids.length + '-';
+}
 // Kör godkann en gång i redigeraren efter en uppdatering, så frågar Google om lov för Drive, e-post och kalender.
 function godkann() { hamtaMapp(); MailApp.getRemainingDailyQuota(); hamtaKalender(); }
 function hamtaMapp() { const it = DriveApp.getFoldersByName(MAPP); return it.hasNext() ? it.next() : DriveApp.createFolder(MAPP); }
@@ -2240,7 +2364,7 @@ async function driveTest() {
     else if (json.error === 'Fel nyckel') throw new Error('Skriptet svarar men nyckeln stämmer inte. Nyckeln i fältet ovan måste vara exakt samma som NYCKEL i skriptet.');
     else throw new Error(json.error || 'Skriptet svarade med fel');
     drivePingCache = null; let ping = { ok: false }; try { ping = await drivePing(); } catch (e) { ping = { ok: false }; }
-    toast(msg + (ping.mail === true ? ' Kvitton kan mejlas.' : ' För att mejla kvitton behöver skriptet uppdateras, se instruktionen nedan.') + (ping.kalender === true ? ' Kalendern kan synkas.' : '') + (state.settings.calSync && ping.paminnelse !== true ? ' För kalendern med påminnelser behöver skriptet uppdateras till version 5.' : ''), 'ok', { duration: 10000 });
+    toast(msg + (ping.mail === true ? ' Kvitton kan mejlas.' : ' För att mejla kvitton behöver skriptet uppdateras, se instruktionen nedan.') + (ping.kalender === true ? ' Kalendern kan synkas.' : '') + (state.settings.calSync && ping.paminnelse !== true ? ' För kalendern med påminnelser behöver skriptet uppdateras till version 6.' : ''), 'ok', { duration: 10000 });
     updateCalStatus(); if (ping.paminnelse === true && !state.meta.calRem) touchCalendar(true);
   } catch (e) { toast('Anslutningen misslyckades: ' + friendlyDriveError(e), 'bad', { duration: 12000 }); }
 }
@@ -2263,7 +2387,7 @@ function afterClosingSaved(day) {
 // för det som senast skickats, så att bara ändringar skickas. Äldre än 60 dagar lämnas som de är i kalendern.
 const CAL_DEFAULT = "lil'bakery beställningar";
 const CAL_BATCH = 25; const CAL_DAYS_BACK = 60;
-// Påminnelse i kalendern kl. 14 tre dagar före. Skickas när skriptet är version 5 (state.meta.calRem).
+// Påminnelse i kalendern kl. 14 tre dagar före. Skickas när skriptet är version 5 eller senare (state.meta.calRem).
 const CAL_REMINDER = { days: 3, time: '14:00' };
 let calTimer = null; let calBusy = false; let calAgain = false;
 function calName() { return String(state.settings.calName || '').trim() || CAL_DEFAULT; }
@@ -2337,6 +2461,251 @@ async function calSync(opts = {}) {
     calBusy = false; updateCalStatus();
     if (calAgain) { calAgain = false; touchCalendar(); }
   }
+}
+
+// ---------- Flera enheter: samma kassa på flera enheter (synk.js och skriptets action 'synk') ----------
+// Beställningar, kvitton, dagsavslut, produkter, kategorier, rabattkoder och företagsuppgifter delas.
+// PIN, Google Drive och kalendern ställs in på varje enhet. Varje ändring sparas först här och skickas sedan,
+// så kassan fungerar utan nät. Skriptet tar bara emot en ändring om ingen annan hunnit ändra samma post.
+const SYNK_POLL = 20000;      // så ofta hämtas de andras ändringar medan kassan är öppen
+const SYNK_TIMEOUT = 60000;   // längsta väntan på ett svar från skriptet
+const SYNK_OLD = 'Skriptet i ditt Google-konto är en äldre version utan delning. Uppdatera det till version 6 enligt stegen under Google Drive.';
+const synkOn = () => S.on && driveConfigured() && !IN_PREVIEW && !staleTab;
+// Synkläget sparas bara när kassan själv är sparad. Annars kunde läget efter en omstart tro att poster som
+// aldrig hann sparas har tagits bort här, och radera dem hos de andra.
+function saveSynk() {
+  if (!stateOnDisk) return false;
+  S.stateRev = state.meta.rev || 0;
+  try { localStorage.setItem(SYNK_KEY, JSON.stringify(S)); return true; } catch (e) { /* prova utan bas, den tar mest plats */ }
+  S.bas = {};
+  try { localStorage.setItem(SYNK_KEY, JSON.stringify(S)); return true; }
+  catch (e) { toast('Kunde inte spara. Lagringen är full eller blockerad.', 'bad'); return false; }
+}
+// Första enheten har kvittonummer 1, 2, 3. Övriga får en bokstav framför: A1, A2.
+function receiptNrNow() { return KS.receiptNr(S.serie, state.nextReceiptNr); }
+// Nytt beställningsnummer. När kassan delas kommer numren från skriptet och enheten håller några i reserv. null = reserven är slut.
+function takeOrderNr() {
+  if (!S.on) { const n = state.nextPreorderNr; state.nextPreorderNr += 1; return n; }
+  const n = KS.takeB(state, S); saveSynk();
+  if (n === null) { toast('Kassan har inga fler beställningsnummer i reserv. Anslut till internet, så hämtas nya.', 'bad', { duration: 9000 }); touchSynk(true); return null; }
+  if (n >= state.nextPreorderNr) state.nextPreorderNr = n + 1;
+  return n;
+}
+function synkStatus() {
+  if (IN_PREVIEW) return { cls: 'warn', text: PREVIEW_MSG };
+  if (!S.on) return { cls: '', text: 'Avstängd. Kassan finns bara på den här enheten.' };
+  if (!driveConfigured()) return { cls: 'warn', text: 'Koppla Google Drive först. Delningen använder samma skript.' };
+  if (staleTab) return { cls: 'warn', text: 'Kassan är öppen i en annan flik. Ladda om den här fliken.' };
+  if (synkBusy) return { cls: '', text: 'Synkar…' };
+  const last = S.lastOk ? `Senast synkad ${S.lastOk.slice(0, 10)} ${timeOf(S.lastOk)}.` : 'Inte synkad ännu.';
+  if (S.lastError) return { cls: 'warn', text: `${last} Senaste försöket misslyckades: ${S.lastError}` };
+  if (navigator.onLine === false) return { cls: 'warn', text: `${last} Ingen uppkoppling. Ändringarna skickas när nätet är tillbaka.` };
+  return { cls: S.lastOk ? 'ok' : '', text: `${last}${S.enheter > 1 ? ` ${S.enheter} enheter delar kassan.` : ''}${S.serie ? ` Den här enhetens kvitton har ${S.serie} framför numret, till exempel #${S.serie}1.` : ''}` };
+}
+function updateSynkStatus() { const el = $('#synk-status'); if (!el) return; const st = synkStatus(); el.className = `status-line ${st.cls}`; el.textContent = st.text; }
+function synkShow() { if (ui.view === 'installningar' && !document.querySelector('.modal-wrap')) rerenderKeepScroll(); else updateSynkStatus(); }
+async function synkPost(body) {
+  const s = state.settings; const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), SYNK_TIMEOUT) : null;
+  let json;
+  try { json = await driveJson(s.driveUrl.trim(), { method: 'POST', body: JSON.stringify({ key: s.driveKey || '', ...body }), signal: ctl ? ctl.signal : undefined }); }
+  catch (e) { if (ctl && ctl.signal.aborted) throw new Error('Skriptet svarade inte i tid.'); throw e; }
+  finally { clearTimeout(timer); }
+  if (!json || !json.ok) {
+    const err = (json && json.error) || '';
+    throw new Error(err === 'Fel nyckel' ? 'Nyckeln stämmer inte med skriptet.' : err === 'Kopian saknas' ? SYNK_OLD : err || 'Skriptet svarade med fel');
+  }
+  return json;
+}
+// Varorna i beställningen som ligger i kassan. Jämförs före och efter ett svar, för att se om en annan enhet har ändrat dem.
+function cartSnap() { const o = state.cart.preorderId ? findPo(state.cart.preorderId) : null; return o ? JSON.stringify([o.lines, o.discount || null]) : null; }
+// Efter ett svar: räknare, kassans köp, sparning och det som syns på skärmen. Kassan sparas alltid före synkläget.
+function synkApplied(res, snap) {
+  const types = new Set(res.changed.map((k) => KS.typeOf(k))); let dirty = res.changed.length > 0;
+  if (types.has('order')) state.preorders.forEach((o) => KO.migrate(o));
+  // Beställningen som ligger i kassan kan ha betalats, avbokats, tagits bort eller fått andra varor på en annan enhet.
+  if (state.cart.preorderId && (!linkedPreorder() || (snap !== undefined && snap !== cartSnap()))) {
+    const o = findPo(state.cart.preorderId); state.cart = { lines: [], discount: null }; types.add('cart'); dirty = true;
+    toast(o ? `Beställning B${o.nr} har ändrats på en annan enhet och ligger inte längre i kassan.` : 'Beställningen i kassan har tagits bort på en annan enhet.', 'bad', { duration: 9000 });
+  }
+  let lostReceipts = false;
+  for (const [k, old] of res.removed || []) {
+    const typ = KS.typeOf(k);
+    if (typ === 'kvitto') lostReceipts = true;
+    // Avslutade beställningar som raderats på en annan enhet ligger kvar i Google Kalender som historik.
+    else if (typ === 'order' && old && !KO.isOpen(old) && state.meta.calSent) delete state.meta.calSent[KS.keyId(k)];
+  }
+  const serie = S.serie || '';
+  if ((state.meta.kvittoSerie || '') !== serie) { state.nextReceiptNr = 1; state.meta.kvittoSerie = serie; types.add('cart'); dirty = true; }
+  // Har kvittona raderats på en annan enhet börjar numren om här också.
+  const next = KS.nextNr(state.receipts, serie); if (next > state.nextReceiptNr || (lostReceipts && next !== state.nextReceiptNr)) { state.nextReceiptNr = next; types.add('cart'); dirty = true; }
+  const nextB = KS.nextB(state); if (nextB !== state.nextPreorderNr) { state.nextPreorderNr = nextB; dirty = true; }
+  if ((state.meta.synkDb || null) !== (S.db || null)) { state.meta.synkDb = S.db; dirty = true; }
+  if (dirty) save();
+  if (dirty || res.progress) saveSynk();
+  for (const d of res.doubles || []) toast(`Beställning B${d.nr} har betalats på två enheter, kvitto #${d.keep} och #${d.extra}. Makulera kvitto #${d.extra} om kunden bara har betalat en gång.`, 'bad', { persist: true, action: 'OK' });
+  if (types.has('order')) touchCalendar();
+  if (types.size) synkRefresh(types);
+}
+// Ritar om det som syns, men inte mitt i en ruta eller medan någon skriver.
+const SYNK_VIEWS = { kassa: ['produkt', 'kategori', 'ordning', 'cart'], forbestallningar: ['order'], kvitton: ['kvitto'], dagsavslut: ['kvitto', 'avslut'], produkter: ['produkt', 'kategori', 'ordning', 'kod'], installningar: ['install', 'cart'] };
+let synkRefreshTimer = null; const synkRefreshTypes = new Set();
+function synkRefresh(types) {
+  if (types) types.forEach((t) => synkRefreshTypes.add(t));
+  clearTimeout(synkRefreshTimer); renderNav();
+  if (!(SYNK_VIEWS[ui.view] || []).some((t) => synkRefreshTypes.has(t))) { synkRefreshTypes.clear(); return; }
+  const active = document.activeElement && document.activeElement.tagName;
+  if (document.querySelector('.modal-wrap') || ['INPUT', 'TEXTAREA', 'SELECT'].includes(active) || ui.editOrder) { synkRefreshTimer = setTimeout(() => synkRefresh(), 2000); return; }
+  const cats = synkRefreshTypes.has('kategori'); synkRefreshTypes.clear();
+  if (ui.view === 'kassa' && !cats) { updateGrid(); updateCart(); } else rerenderKeepScroll();
+}
+// Ett varv: skicka det som ändrats här, ta emot det som ändrats hos de andra. Upprepas tills inget finns kvar.
+// force = fråga skriptet även om inget har ändrats här. cur = synkläget när varvet började: byts det under tiden avbryts varvet.
+async function synkLoop(cur, opts) {
+  try {
+    for (let round = 0; round < 40; round++) {
+      const pull = !!S.resync;   // enheten jämför allt med skriptet på nytt: hämta först, skicka sedan
+      const { body, sent, more, blocked } = KS.request(state, S, { pull });
+      if (blocked) {
+        // Enheten saknar det mesta av det den har delat. Då är det lagringen som har tappat data, och inget får raderas hos de andra.
+        KS.forget(S); saveSynk();
+        toast('Många poster saknades på den här enheten. De hämtas tillbaka från den delade kassan.', 'bad', { duration: 9000 });
+        continue;
+      }
+      const idle = !pull && !S.forst && !S.nollstall && !body.poster.length && !body.villB;
+      if (idle && (round > 0 || (!opts.force && Date.now() - synkLast < SYNK_POLL - 2000))) break;
+      if (round === 0) updateSynkStatus();
+      // Första delningen och Börja om skickas med tills skriptet har svarat, även efter ett tappat svar eller en omstart.
+      if (S.nollstall) body.nollstall = true; else if (S.forst) body.forst = true;
+      const json = await synkPost(body);
+      if (S !== cur || !S.on) return false;   // avstängd eller omstartad under tiden
+      if (json.upptagen) {
+        synkStop();
+        toast('En annan enhet hann dela sin kassa först. Delningen är avstängd på den här enheten. Bocka i Dela kassan med andra enheter igen för att hämta den delade kassan.', 'bad', { persist: true, action: 'OK' });
+        synkShow(); return false;
+      }
+      if (json.poster === undefined && !json.bytt) throw new Error(SYNK_OLD);
+      const snap = cartSnap();
+      const res = KS.absorb(state, S, sent, json, pull ? { force: true, keep: true } : {});
+      if (res.reset) {
+        synkStop();
+        toast('Den delade kassan i Google har börjat om. Delningen är avstängd på den här enheten. Slå på den igen under Inställningar, Flera enheter, för att hämta den nya.', 'bad', { persist: true, action: 'OK' });
+        synkShow(); return false;
+      }
+      delete S.forst; delete S.nollstall; if (pull) delete S.resync; if (!more) delete S.massOk;
+      synkLast = Date.now(); S.lastOk = new Date().toISOString(); S.lastError = '';
+      if (typeof json.enheter === 'number') S.enheter = json.enheter;
+      synkApplied(res, snap);
+      if (!pull && !res.progress && !more) break;
+    }
+    if (opts.toast) toast('Kassan är synkad');
+    return true;
+  } catch (e) {
+    if (S !== cur) return false;
+    S.lastError = friendlyDriveError(e) || 'Okänt fel'; saveSynk();
+    if (opts.toast) toast('Kunde inte synka: ' + S.lastError, 'bad', { duration: 12000 });
+    return false;
+  }
+}
+async function synkRun(opts = {}) {
+  if (!synkOn()) return false;
+  if (synkBusy) { synkAgain = true; return false; }
+  if (navigator.onLine === false) { updateSynkStatus(); if (opts.toast) toast('Ingen uppkoppling. Kassan synkar när nätet är tillbaka.', 'bad'); return false; }
+  synkBusy = true;
+  try { return await synkLoop(S, opts); }
+  finally { synkBusy = false; updateSynkStatus(); if (synkAgain) { synkAgain = false; touchSynk(); } }
+}
+// Väntar tills ett pågående varv är klart, så att läget inte byts under det.
+async function synkIdle() { while (synkBusy) await new Promise((r) => setTimeout(r, 80)); }
+function synkStop() {
+  KS.off(S); delete S.enheter; clearTimeout(synkTimer);
+  delete state.meta.synkDb; state.nextPreorderNr = KS.nextB(state); save(); saveSynk(); updateSynkStatus();
+}
+function synkReady() {
+  const problem = driveUrlProblem(); if (problem) { toast(IN_PREVIEW ? problem : 'Koppla Google Drive först. ' + problem, 'bad', { duration: 15000 }); return false; }
+  if (navigator.onLine === false) { toast('Ingen uppkoppling. Försök igen när enheten har internet.', 'bad'); return false; }
+  return true;
+}
+// Rutan Dela kassan med andra enheter.
+let synkChanging = false;
+async function synkToggle(el) {
+  const want = el.checked; el.checked = S.on;   // rutan ändras först när det är klart
+  if (synkChanging) return;
+  synkChanging = true;
+  try { if (want) await synkJoin(); else await synkLeave(); } finally { synkChanging = false; }
+}
+// Slå på. Tre lägen: är den delade kassan tom blir den här enhetens kassa den gemensamma (forst). Har enheten delat
+// just den kassan förut hämtas den och det som bara finns här skickas upp (kand). Annars hämtas den delade kassan
+// och ersätter det som finns på enheten (ny).
+async function synkJoin() {
+  if (!synkReady()) return;
+  await synkIdle(); synkBusy = true;
+  let run = false; let joined = false;
+  try {
+    const info = await synkPost({ action: 'synk', titta: true, enhet: S.enhet });
+    if (info.antal === undefined) throw new Error(SYNK_OLD);
+    const a = info.antal; const mine = state.receipts.length + state.preorders.length;
+    const mode = !info.seq ? 'forst' : S.sist && S.sist === info.db && mine ? 'kand' : 'ny';
+    const here = `${state.receipts.length} kvitton, ${state.preorders.length} beställningar och ${state.products.length} produkter`;
+    const there = `${a.kvitto || 0} kvitton, ${a.order || 0} beställningar och ${a.produkt || 0} produkter`;
+    const ok = mode === 'forst'
+      ? await confirmDialog({ title: 'Dela kassan', text: `Kassan på den här enheten blir den gemensamma: ${here} skickas till ditt Google-konto. Andra enheter som slår på delningen hämtar sedan samma kassa.`, ok: 'Dela kassan' })
+      : mode === 'kand'
+        ? await confirmDialog({ title: 'Dela kassan igen', text: `Den här enheten har delat kassan förut. Den delade kassan med ${there} hämtas hit. Det som bara finns på den här enheten skickas upp till de andra. Har samma kvitto, beställning eller produkt ändrats på båda håll gäller den delade kassans version.`, ok: 'Dela kassan igen' })
+        : await confirmDialog({ title: 'Hämta den delade kassan', text: `I ditt Google-konto finns redan en delad kassa med ${there}. Den här enheten hämtar den, och den ersätter det som finns här.${mine ? `<br><br><b>Obs:</b> På den här enheten finns ${state.receipts.length} kvitton och ${state.preorders.length} beställningar. Det av dem som inte finns i den delade kassan försvinner. Spara en säkerhetskopia först om du är osäker. Ska den här enhetens kassa gälla i stället: tryck Avbryt och välj Börja om från den här enheten.` : ''}`, ok: 'Hämta den delade kassan', danger: !!mine });
+    if (!ok) return;
+    if (mode === 'ny' && mine && !(await requirePin('Att ersätta kassan kräver PIN'))) return;
+    const next = Object.assign(KS.fresh(S.enhet, S.serie), { on: true });
+    if (mode === 'ny') {
+      const { body, sent } = KS.request(state, next, { pull: true });
+      const json = await synkPost(body);
+      if (json.poster === undefined) throw new Error(SYNK_OLD);
+      S = next; const res = KS.absorb(state, S, sent, json, { force: true });
+      joined = true;
+      state.cart = { lines: [], discount: null }; ui.cat = 'all'; state.meta.sample = false; calForce();
+      synkLast = Date.now(); S.lastOk = new Date().toISOString(); if (typeof json.enheter === 'number') S.enheter = json.enheter;
+      synkApplied({ ...res, changed: res.changed.concat('order|', 'cart|'), progress: true });
+    } else {
+      // Läget sparas direkt och ångras inte om svaret tappas: nästa varv fortsätter där det här slutade.
+      S = next; if (mode === 'forst') S.forst = true; else KS.forget(S);
+      delete state.meta.synkDb; save(); saveSynk();
+    }
+    run = true;
+  } catch (e) {
+    toast('Kunde inte slå på delningen: ' + friendlyDriveError(e), 'bad', { duration: 12000 });
+  } finally { synkBusy = false; updateSynkStatus(); }
+  if (!run) return;
+  const ok = await synkRun({ force: true });
+  render();
+  if (!S.on) return;   // en annan enhet hann före, se synkLoop
+  toast(joined ? 'Den delade kassan är hämtad' : ok ? 'Kassan delas nu med andra enheter' : 'Delningen är påslagen. Resten skickas när anslutningen fungerar.', ok || joined ? 'ok' : 'bad', { duration: 6000 });
+}
+// Stäng av. Först skickas det som inte har hunnit skickas.
+async function synkLeave() {
+  if (!(await confirmDialog({ title: 'Sluta dela kassan', text: 'Den här enheten får inte längre de andra enheternas ändringar, och skickar inte sina egna. Det som finns i kassan nu ligger kvar här. Du kan slå på delningen igen senare.', ok: 'Sluta dela', danger: true }))) return;
+  await synkIdle();
+  if (S.on) await synkRun({ force: true });
+  await synkIdle();
+  if (!S.on) { render(); return; }
+  const left = KS.request(state, S).body.poster.length;
+  if (left && !(await confirmDialog({ title: 'Allt är inte skickat', text: `${left} ${left === 1 ? 'ändring' : 'ändringar'} på den här enheten har inte gått att skicka till den delade kassan. Slutar du dela nu finns ${left === 1 ? 'den' : 'de'} bara kvar här.`, ok: 'Sluta dela ändå', danger: true }))) return;
+  await synkIdle();
+  synkStop(); render(); toast('Delningen är avstängd på den här enheten');
+}
+// Börja om: den delade kassan i Google ersätts med kassan på den här enheten. De andra får gå med på nytt.
+async function synkReset() {
+  if (synkChanging || !synkReady()) return;
+  synkChanging = true;
+  try {
+    if (!(await confirmDialog({ title: 'Börja om från den här enheten', text: `Den delade kassan i ditt Google-konto ersätts med kassan på den här enheten: ${state.receipts.length} kvitton, ${state.preorders.length} beställningar och ${state.products.length} produkter. De andra enheterna slutar dela och får slå på delningen igen. Då hämtar de den här kassan, och det som bara finns på dem försvinner.`, ok: 'Börja om', danger: true }))) return;
+    if (!(await requirePin('Att börja om delningen kräver PIN'))) return;
+    await synkIdle();
+    // Sparas direkt och skickas tills skriptet har svarat. Ångras inte om svaret tappas.
+    S = Object.assign(KS.fresh(S.enhet, S.serie), { on: true, nollstall: true });
+    delete state.meta.synkDb; save(); saveSynk();
+    const ok = await synkRun({ force: true });
+    render(); toast(ok ? 'Den delade kassan har börjat om från den här enheten' : 'Delningen börjar om så snart anslutningen fungerar.', ok ? 'ok' : 'bad', { duration: 6000 });
+  } finally { synkChanging = false; }
 }
 
 // ---------- Kvitto som PDF och e-post ----------
@@ -2765,11 +3134,12 @@ function backup() {
 }
 async function applyBackup(data, sourceLabel) {
   if (!data || data.app !== 'lilbakery-kassa' || !data.state) throw new Error('Filen är inte en säkerhetskopia från kassan.');
+  if (S.on) { toast('Kassan delas med andra enheter. Stäng av Dela kassan med andra enheter under Flera enheter innan du återställer en kopia.', 'bad', { duration: 12000 }); return false; }
   const n = migrate(data.state); delete n.meta.menuUpgraded;
   const newer = state.meta.lastChange && data.exportedAt && state.meta.lastChange > data.exportedAt && (state.receipts.length || state.preorders.length);
   if (!(await confirmDialog({ title: 'Återställ från kopia', text: `Kopian innehåller ${n.receipts.length} kvitton, ${n.preorders.length} beställningar och ${n.products.length} produkter (${esc(sourceLabel)}). Allt som finns i kassan nu ersätts.${newer ? `<br><br><b>Obs:</b> Kassan på den här enheten har ändringar som är nyare än kopian (senast ${state.meta.lastChange.slice(0, 10)} ${timeOf(state.meta.lastChange)}). De försvinner om du återställer.` : ''}`, ok: 'Återställ', danger: true }))) return false;
   if (!(await requirePin('Återställning kräver PIN'))) return false;
-  n.nextReceiptNr = Math.max(n.nextReceiptNr || 1, ...n.receipts.map((r) => r.nr + 1), 1);
+  n.nextReceiptNr = Math.max(n.nextReceiptNr || 1, KS.nextNr(n.receipts, S.serie || '')); n.meta.kvittoSerie = S.serie || ''; delete n.meta.synkDb;
   const drive = { driveUrl: state.settings.driveUrl, driveKey: state.settings.driveKey, driveAuto: state.settings.driveAuto };
   state = n; if (!state.settings.driveUrl) Object.assign(state.settings, drive);
   state.meta.drivePending = false; calForce(); save(); toast('Kopian är återställd'); render(); touchCalendar(); return true;
@@ -2786,7 +3156,7 @@ function restore() {
 async function wipe() {
   const hasCodes = state.codes.length > 0;
   const choice = await new Promise((resolve) => {
-    const m = openModal({ title: 'Radera kvitton', body: `<p class="modal-text">Alla ${state.receipts.length} kvitton och ${state.closings.length} dagsavslut raderas och kvittonumreringen börjar om från 1. Produkter och inställningar behålls. Spara en säkerhetskopia först om du vill kunna ångra dig.</p>${hasCodes ? `<p class="modal-text">Statistiken för ${state.codes.length} ${state.codes.length === 1 ? 'rabattkod' : 'rabattkoder'} nollställs också, eftersom den räknas från kvittona.</p><label class="check"><input type="checkbox" id="wipe-codes" checked> Avaktivera rabattkoderna</label>` : ''}`,
+    const m = openModal({ title: 'Radera kvitton', body: `<p class="modal-text">Alla ${state.receipts.length} kvitton och ${state.closings.length} dagsavslut raderas och kvittonumreringen börjar om från 1. Produkter och inställningar behålls. Spara en säkerhetskopia först om du vill kunna ångra dig.</p>${S.on ? '<p class="modal-text"><b>Kassan delas med andra enheter.</b> Kvittona och dagsavsluten raderas på alla enheter.</p>' : ''}${hasCodes ? `<p class="modal-text">Statistiken för ${state.codes.length} ${state.codes.length === 1 ? 'rabattkod' : 'rabattkoder'} nollställs också, eftersom den räknas från kvittona.</p><label class="check"><input type="checkbox" id="wipe-codes" checked> Avaktivera rabattkoderna</label>` : ''}`,
       footer: '<button class="btn ghost" data-close>Avbryt</button><button class="btn danger" data-ok>Radera allt</button>', onClose: (r) => resolve(r || null) });
     $('[data-ok]', m.el).addEventListener('click', () => m.close({ deactivate: hasCodes && $('#wipe-codes', m.el).checked }));
   });
@@ -2796,7 +3166,9 @@ async function wipe() {
   state.receipts = []; state.closings = []; state.nextReceiptNr = 1; state.cart = { lines: [], discount: null }; state.preorders = state.preorders.filter((o) => KassaOrder.isOpen(o));
   // Raderade beställningar ligger kvar i Google Kalender som historik.
   const kept = new Set(state.preorders.map((o) => o.id)); const sent = state.meta.calSent || {}; Object.keys(sent).forEach((id) => { if (!kept.has(id)) delete sent[id]; });
-  save(); toast('Kvitton och dagsavslut raderade'); render();
+  save();
+  if (S.on) { S.massOk = true; saveSynk(); }   // kassören har bett om det: raderingen får gå till de andra enheterna
+  toast('Kvitton och dagsavslut raderade'); render();
 }
 async function setPin() {
   if (state.settings.pin && !(await requirePin('Ange nuvarande PIN'))) return;
@@ -2852,6 +3224,8 @@ const actions = {
   'drive-now': () => { state.meta.driveCsvDay = state.meta.driveCsvDay || (state.closings.some((c) => c.day === dayKey()) ? dayKey() : null); driveUpload({ toast: true }); },
   'drive-restore': () => driveRestore(),
   'cal-now': () => { calForce(); calSync({ toast: true }); },
+  'synk-now': () => { if (!S.on) { toast('Bocka i Dela kassan med andra enheter först.', 'bad'); return; } if (!synkReady()) return; if (synkBusy) { toast('Kassan synkar redan'); return; } synkRun({ toast: true, force: true }); },
+  'synk-reset': () => synkReset(),
   'copy-script': async () => { try { await navigator.clipboard.writeText(driveScriptText()); toast('Skriptet är kopierat. Klistra in det i script.google.com.'); } catch (e) { toast('Markera texten i rutan och kopiera den manuellt', 'bad'); } },
   preorder: () => preorderFromCart(),
   'po-pay': ({ id }) => { const o = findPo(id); if (o) openPreorderInCart(o, paySwish); },
@@ -2912,6 +3286,7 @@ document.addEventListener('change', (e) => {
   if (role === 'kvitto-day') { ui.kvittoDay = el.value || dayKey(); render(); }
   else if (role === 'kvitto-all') { ui.kvittoAll = el.checked; render(); }
   else if (role === 'close-day') { ui.closeDay = el.value || dayKey(); render(); }
+  else if (role === 'synk-on') synkToggle(el);
   else if (el.dataset.setting) { const prev = pendingSettings.get(el.dataset.setting); if (prev) { clearTimeout(prev.t); pendingSettings.delete(el.dataset.setting); } saveSetting(el.dataset.setting, el); }
 });
 document.addEventListener('keydown', (e) => {
@@ -2922,6 +3297,20 @@ window.addEventListener('online', () => { if (state.meta.drivePending && driveCo
 if (state.meta.drivePending && driveConfigured() && state.settings.driveAuto) setTimeout(() => driveUpload().catch(() => {}), 6000);
 window.addEventListener('online', () => { if (calOn()) setTimeout(() => calSync().catch(() => {}), 3000); });
 if (calOn()) setTimeout(() => calSync().catch(() => {}), 7000);
+// Flera enheter: synka vid start, när nätet kommer tillbaka, när kassan öppnas igen och med jämna mellanrum.
+window.addEventListener('online', () => touchSynk(true));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') touchSynk(true); });
+setInterval(() => { if (S.on && document.visibilityState === 'visible') synkRun().catch(() => {}); }, SYNK_POLL);
+// Två flikar med samma kassa skriver över varandra. Den flik som inte gjorde ändringen laddas om.
+window.addEventListener('storage', (e) => {
+  if (staleTab || !S.on || (e.key !== STORE_KEY && e.key !== SYNK_KEY)) return;
+  staleTab = true; clearTimeout(synkTimer);
+  if (!document.querySelector('.modal-wrap') && !state.cart.lines.length) { location.reload(); return; }
+  updateSynkStatus();
+  toast('Kassan har ändrats i en annan flik. Ladda om för att fortsätta här.', 'bad', { action: 'Ladda om', onAction: () => location.reload(), persist: true });
+});
+if (synkBootMsg) toast(synkBootMsg, 'bad', { persist: true, action: 'OK' });
+touchSynk();
 window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installPrompt = e; if (ui.view === 'installningar') render(); });
 window.addEventListener('kassa:update', () => {
   const active = document.activeElement && document.activeElement.tagName;

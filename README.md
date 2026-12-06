@@ -11,7 +11,8 @@ kassa/
   index.html              Hela appen (gränssnitt och logik)
   rabatt.js               Rabattkoder: skapa, kontrollera och räkna användning
   bestallning.js          Beställningar: status, agenda, månadskalender, kalenderfil och meddelanden
-  tests/                  Tester för rabatt.js, bestallning.js och Google-skriptet (node --test tests/*.test.mjs)
+  synk.js                 Flera enheter: vad som skickas, hur svaret tas emot och hur ändringar slås ihop
+  tests/                  Tester för rabatt.js, bestallning.js, synk.js och Google-skriptet (node --test tests/*.test.mjs)
   manifest.webmanifest    Gör att appen kan installeras på hemskärmen
   sw.js                   Service worker: appen fungerar utan internet
   icons/                  Appikoner
@@ -78,7 +79,8 @@ klistras in direkt i importrutan.
 ## Data och säkerhetskopior
 
 Kvitton, dagsavslut, produkter och inställningar ligger i webbläsarens lagring
-på den enhet som används. Ingenting skickas någon annanstans. Därför:
+på den enhet som används. Ingenting skickas någon annanstans, om du inte slår på
+Google Drive eller delar kassan mellan flera enheter (se nedan). Därför:
 
 - Ta en **säkerhetskopia** (Inställningar → Spara säkerhetskopia) efter varje
   försäljningsdag och spara filen på datorn eller i molnet.
@@ -184,7 +186,7 @@ Utlämnade beställningar får ingen påminnelse. Med ett skript före version 5
 synkas kalendern utan påminnelser. När skriptet uppdaterats skickas alla
 beställningar igen, med påminnelse.
 
-Synken går genom samma skript som Google Drive, version 5:
+Synken går genom samma skript som Google Drive, version 5 eller senare:
 
 1. Kopiera skriptet under *Inställningar → Google Drive* och ersätt koden i
    script.google.com. Spara.
@@ -196,6 +198,66 @@ Synken går genom samma skript som Google Drive, version 5:
 
 Frågar Google inte om lov i steg 2: ta bort skriptets åtkomst på
 <https://myaccount.google.com/connections> och kör `godkann` igen.
+
+## Flera enheter
+
+Under *Inställningar → Flera enheter* kan flera enheter använda samma kassa
+samtidigt, till exempel en iPad och en telefon. Det går genom samma skript som
+Google Drive, version 6.
+
+1. Uppdatera skriptet: *Kopiera skriptet*, ersätt koden i script.google.com,
+   spara och gör en ny version av distributionen.
+2. Bocka i *Dela kassan med andra enheter* på enheten som har alla kvitton och
+   beställningar. Dess kassa blir den gemensamma.
+3. Fyll i samma adress och nyckel under Google Drive på den andra enheten och
+   bocka i samma ruta där. Enheten hämtar den gemensamma kassan, och det som
+   fanns på den ersätts.
+
+Så fungerar det:
+
+- **Delas:** beställningar, kvitton, dagsavslut, produkter, kategorier,
+  rabattkoder och företagsuppgifterna (namn, Swish-nummer, texter, moms).
+  **Delas inte:** PIN-kod, Google Drive och Google Kalender, som ställs in på
+  varje enhet. Låt bara en enhet synka till kalendern.
+- Varje ändring sparas först på enheten och skickas sedan. Kassan fungerar
+  därför utan internet och skickar ändringarna när nätet är tillbaka. De andras
+  ändringar hämtas var tjugonde sekund medan kassan är öppen.
+- **Kvittonummer** hålls isär per enhet. Den första enheten har 1, 2, 3, nästa
+  får en bokstav framför: A1, A2. Sedan C, D och så vidare (B är beställningarnas
+  bokstav).
+- **Beställningsnummer** delas ut av skriptet. Varje enhet håller tre nummer i
+  reserv, så utan internet går det att lägga upp tre nya beställningar. Sedan
+  behöver enheten nät för att få fler. Numren kommer därför inte alltid i
+  tidsordning mellan enheterna. Försäljning och kvitton har ingen sådan gräns.
+- Ändrar två enheter samma beställning samtidigt slås ändringarna ihop fält för
+  fält. Har båda ändrat samma fält gäller den senaste ändringen. Loggen behåller
+  båda. Ett makulerat kvitto förblir makulerat.
+- Betalningen hålls ihop: en beställning är antingen betald med ett visst kvitto
+  eller obetald, aldrig något mittemellan. Betalas samma beställning på två
+  enheter innan de hunnit synka skapas två kvitton. Kassan säger då till och
+  talar om vilket kvitto som ska makuleras om kunden bara har betalat en gång.
+- Ligger en beställning i kassan och den betalas eller ändras på en annan enhet
+  töms kassan, så att den inte betalas två gånger.
+- **Stänga av och slå på igen:** en enhet som slutar dela behåller sin kassa.
+  Slås delningen på igen mot samma delade kassa hämtas den, och det som bara
+  finns på enheten skickas upp. Inget ersätts. Har samma sak ändrats på båda
+  håll gäller den delade kassans version.
+- **Skydd mot att radera av misstag:** en enhet raderar bara hos de andra det
+  som kassören själv har tagit bort. Saknar en enhet plötsligt det mesta av
+  kassan, till exempel efter ett fel i webbläsarens lagring, hämtas allt tillbaka
+  från den delade kassan i stället. Stämmer inte enhetens kassa med den delade
+  stängs delningen av på enheten och kassan säger till.
+- Ha kassan öppen i en flik per enhet. Öppnas den i två flikar laddas den ena om.
+- Den gemensamma kassan ligger i filen `kassa-delad.json` i mappen
+  *lil'bakery Kassa* på Drive. Rör den inte för hand.
+- *Återställ från kopia* och *Hämta senaste kopian* går inte när kassan delas.
+  Stäng av delningen först. *Radera alla kvitton* raderar på alla enheter.
+- **Börja om från den här enheten** (under *Så delar du kassan*) ersätter den
+  gemensamma kassan med enhetens egen, till exempel om fel enhet delade först
+  eller efter en återställning. De andra enheterna får slå på delningen igen.
+
+För att prova delningen utan Google: `node tests/_server.mjs` startar ett
+låtsas-Google på datorn, som kör samma skript som appen visar.
 
 ## Ny version
 
